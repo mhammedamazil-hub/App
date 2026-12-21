@@ -1,0 +1,28 @@
+name: Build cpp-armour WASM
+description: >-
+  Builds OpenCV 4.10 (core/imgproc/objdetect/video, cached) and the
+  cpp-armour C++ tracker/OpenCV module to WebAssembly with Emscripten.
+  Output: cpp-armour.js + cpp-armour.wasm (+ .data with the Haar cascade)
+  in the given output directory.
+
+inputs:
+  output-dir:
+    description: Directory to copy the built module into.
+    required: false
+    default: cpp-armour/wasm-out
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Emscripten
+      uses: mymindstorm/setup-emsdk@v14
+      with:
+        version: 4.0.10
+    - name: Cache OpenCV wasm build
+      uses: actions/cache@v4
+      with:
+        path: cpp-armour/cpp/build/opencv-build
+        key: opencv-4.10.0-em4.0.10-${{ hashFiles('cpp-armour/scripts/build-wasm.sh') }}
+    - name: Build cpp-armour module
+      shell: bash
+      run: bash cpp-armour/scripts/build-wasm.sh "${{ inputs.output-dir }}"

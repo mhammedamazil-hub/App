@@ -9,6 +9,8 @@ on:
       - 'site/**'
       - 'tests/**'
       - 'ar-armour/**'
+      - 'cpp-armour/**'
+      - '.github/actions/build-cpp-wasm/**'
   workflow_dispatch:
 
 permissions:
@@ -21,7 +23,24 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  build-cpp:
+    # C++ WASM module for /cpp-armour/. continue-on-error: a C++ build hiccup
+    # must never break the existing site deploy (the page falls back to a JS
+    # smoother when the module is absent).
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cpp-wasm
+        with:
+          output-dir: cpp-wasm-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpp-wasm
+          path: cpp-wasm-out
+
   deploy:
+    needs: build-cpp
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -46,6 +65,32 @@ jobs:
         run: |
           bash ar-armour/scripts/build-pages.sh "/${{ github.event.repository.name }}/ar-armour"
           cp -r ar-armour/out _site/ar-armour
+      - name: Download cpp-armour WASM
+        if: needs.build-cpp.result == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: cpp-wasm
+          path: cpp-wasm-out
+      - name: Add C++ armour page
+        shell: bash
+        run: |
+          mkdir -p _site/cpp-armour/armour
+          cp cpp-armour/web/index.html _site/cpp-armour/index.html
+          cp ar-armour/public/armour/mark85_parts.glb ar-armour/public/armour/armour_meta.json _site/cpp-armour/armour/
+          cp -r ar-armour/public/mediapipe _site/cpp-armour/mediapipe
+          if [ -f cpp-wasm-out/cpp-armour.js ]; then
+            mkdir -p _site/cpp-armour/wasm
+            cp cpp-wasm-out/cpp-armour.js cpp-wasm-out/cpp-armour.wasm _site/cpp-armour/wasm/
+            cp cpp-wasm-out/cpp-armour.data _site/cpp-armour/wasm/ 2>/dev/null || true
+          else
+            echo "cpp-armour wasm missing - page will use JS fallback" >&2
+          fi
+          # esbuild cannot resolve three/mediapipe via NODE_PATH (exports maps),
+          # so borrow the app's installed deps through a symlink.
+          ln -sfn "$GITHUB_WORKSPACE/ar-armour/node_modules" cpp-armour/node_modules
+          npx -y esbuild@0.25.5 cpp-armour/web/main.ts --bundle --format=esm --minify --outfile=_site/cpp-armour/bundle.js --log-level=warning \
+            || echo "::warning::cpp-armour bundle failed - /cpp-armour/ page will be inert, main site unaffected"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
