@@ -26,7 +26,7 @@ export const HAND_MODEL_REMOTE_URL =
  * while erase mode is on; failure to load is non-fatal (body stays visible). */
 export const SEGMENTER_MODEL_URL = assetPath("/models/segment/selfie_segmentation.tflite");
 export const SEGMENTER_MODEL_REMOTE_URL =
-  "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmentation/float16/1/selfie_segmentation.tflite";
+  "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite";
 
 export interface MaskFrame {
   data: Uint8Array;
@@ -136,6 +136,11 @@ export class VisionPipeline {
   hands: HandLandmarker | null = null;
   delegate: "GPU" | "CPU" = "GPU";
   segmentation = false;
+  /** last segmenter load error (surfaced in the HUD when erase is requested) */
+  segError: string | null = null;
+  get segmenterReady() {
+    return this.segmenter !== null;
+  }
   lastPoseMs = 0;
   lastHandMs = 0;
   handCount = 0;
@@ -277,6 +282,7 @@ export class VisionPipeline {
         this.segmenter = await create("CPU");
       } catch (cpuErr) {
         this.segFailed = true;
+        this.segError = errText(cpuErr);
         throw cpuErr;
       }
     }
@@ -287,6 +293,10 @@ export class VisionPipeline {
     this.segmentation = on;
     this.maskFrame = null;
     if (on) {
+      // Allow a retry: a transient network failure at boot must not latch
+      // erase mode off forever (re-toggling recovers it).
+      this.segFailed = false;
+      this.segError = null;
       // Non-fatal: if the segmenter cannot load, erase mode simply has no
       // mask and the real body remains visible (toggle still respected).
       await this.ensureSegmenter().catch((e) => console.warn("[vision] segmenter unavailable", e));

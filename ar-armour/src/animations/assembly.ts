@@ -33,6 +33,9 @@ interface Flight {
   foldAxis: number;
   foldFlat: number;
   foldShrink: number;
+  /** gyro-stabilisation wobble: axis + phase, amplitude decays to zero at dock */
+  wobbleAxis: THREE.Vector3;
+  wobblePhase: number;
 }
 
 /** Stable per-piece fold profile (hash of the piece name). */
@@ -43,6 +46,7 @@ function foldProfile(piece: string) {
     foldAxis: h % 3,
     foldFlat: 0.55 + (h % 5) * 0.06,
     foldShrink: 0.38 + ((h >> 3) % 5) * 0.06,
+    wobblePhase: (h % 100) / 10,
   };
 }
 
@@ -64,6 +68,18 @@ function randomQuat(out: THREE.Quaternion) {
   const s1 = Math.sqrt(1 - u1);
   const s2 = Math.sqrt(u1);
   return out.set(s1 * Math.sin(u2), s1 * Math.cos(u2), s2 * Math.sin(u3), s2 * Math.cos(u3));
+}
+
+function spinAxisOf() {
+  return new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize();
+}
+
+/** Wobble axis perpendicular to the flight direction (gyro correction plane). */
+function wobbleAxisOf(spin: THREE.Vector3, from: THREE.Vector3) {
+  const dir = from.clone().normalize();
+  const w = new THREE.Vector3().crossVectors(spin, dir);
+  if (w.lengthSq() < 0.01) w.set(0, 1, 0);
+  return w.normalize();
 }
 
 function sideSign(piece: string) {
@@ -191,6 +207,7 @@ export class SuitController {
         const c2 = out.multiplyScalar(rand(0.2, 0.38));
         const swirl = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-0.5, 0.5)).normalize().multiplyScalar(rand(0.25, 0.6));
         const c1 = p0.clone().multiplyScalar(rand(0.4, 0.6)).add(swirl);
+        const spinAxis = spinAxisOf();
         const ignition = name === "arc_reactor" || name === "chest";
         const helmetPiece = name === "helmet" || name === "helmet_rear" || name === "faceplate";
         this.flights.push({
@@ -203,7 +220,8 @@ export class SuitController {
           c2,
           p3: new THREE.Vector3(),
           q0: randomQuat(new THREE.Quaternion()),
-          spinAxis: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(),
+          spinAxis,
+          wobbleAxis: wobbleAxisOf(spinAxis, p0),
           spin: (ignition || helmetPiece ? rand(0.45, 1.1) : rand(1.5, 3.2)) * Math.PI * (Math.random() < 0.5 ? -1 : 1),
           ease: ignition ? easeInOutQuint : helmetPiece ? easeInOutCubic : pick([easeInOutCubic, easeOutQuart, easeInOutQuint]),
           done: false,
@@ -244,7 +262,8 @@ export class SuitController {
           c2,
           p3,
           q0: new THREE.Quaternion(),
-          spinAxis: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(),
+          spinAxis: spinAxisOf(),
+          wobbleAxis: wobbleAxisOf(spinAxisOf(), p3),
           spin: rand(1.2, 3.0) * Math.PI * (Math.random() < 0.5 ? -1 : 1),
           ease: pick([easeInCubic, easeInQuad]),
           done: false,
@@ -307,7 +326,13 @@ export class SuitController {
         }
         const e = f.ease(u);
         bezier(f.p0, f.c1, f.c2, f.p3, e, this.off);
-        const er = easeOutCubic(Math.min(1, u * 1.15));
+        // Film physics: pieces gyro-stabilise and finish rotating well before
+        // arrival (guided lock-on), then only translate in. Rotation is done
+        // by ~62% of the flight; residual spin decays with it.
+        const er = easeOutCubic(Math.min(1, u * 1.6));
+        // Thruster-correction wobble: visible mid-flight, zero at spawn/dock.
+        const wobAmp = 0.05 * Math.sin(Math.PI * Math.min(1, u)) * (1 - er * 0.6);
+        this.off.addScaledVector(f.wobbleAxis, Math.sin(t * 20 + f.wobblePhase) * wobAmp);
         this.q.slerpQuaternions(f.q0, IDENT_Q, er);
         this.qs.setFromAxisAngle(f.spinAxis, f.spin * (1 - er));
         this.q.premultiply(this.qs);

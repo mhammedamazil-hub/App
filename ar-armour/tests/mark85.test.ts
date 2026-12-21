@@ -185,8 +185,15 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
   check("merged suit contains every piece vertex (excl. eyes)",
     !!merged && merged.geometry.attributes.position.count === pieceVerts,
     `${merged?.geometry.attributes.position?.count} vs ${pieceVerts}`);
-  check("segmenter model is the selfie segmentation model",
-    SEGMENTER_MODEL_REMOTE_URL.includes("selfie_segmentation"), SEGMENTER_MODEL_REMOTE_URL);
+  check("segmenter model is the selfie segmenter model",
+    SEGMENTER_MODEL_REMOTE_URL.includes("selfie_segmenter.tflite"), SEGMENTER_MODEL_REMOTE_URL);
+  // Regression: merged suit must carry per-piece material groups (colours),
+  // not one cloned metal for the whole body (uniform chrome bug).
+  const mergedMats = merged?.material;
+  const groupCount = merged?.geometry.groups?.length ?? 0;
+  check("merged suit keeps per-piece material groups",
+    !!merged && groupCount > 1 && Array.isArray(mergedMats) && mergedMats.length === groupCount,
+    `groups=${groupCount} mats=${Array.isArray(mergedMats) ? mergedMats.length : 1}`);
 
   const tmp = new THREE.Vector3();
   for (const name of ["chest", "thigh_L", "forearm_R"]) {
