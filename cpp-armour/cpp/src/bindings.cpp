@@ -102,7 +102,7 @@ EMSCRIPTEN_BINDINGS(cpp_armour) {
            +[](const val& rest, int w, int h, float fov) {
              return new PoseTracker(toFloatVec(rest), w, h, fov);
            },
-           rvp::take_ownership);
+           return_value_policy::take_ownership);
 
   function("version", +[]() { return std::string("cpp-armour 1.0 (OpenCV + C++ tracker, Emscripten)"); });
   function("jointNames", +[]() {
