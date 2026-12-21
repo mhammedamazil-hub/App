@@ -324,8 +324,8 @@ export default function HUD(p: Props) {
               <li>• Needs HTTPS (this preview link) or http://localhost on the device itself.</li>
             </ul>
             <p className="mt-6 text-[10px] text-white/35">
-              Armour model: “Low Poly Iron Man” by aneeqayounas (Sketchfab), CC-BY-4.0 — segmented into 28 parts with
-              headless Blender.
+              Armour model: “Iron-Man Mark 85 | Rigged” by 9A Films (Sketchfab), CC-BY-4.0 — converted into 29
+              body-tracked pieces.
             </p>
           </div>
         </div>
