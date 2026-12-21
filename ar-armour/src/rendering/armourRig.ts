@@ -259,22 +259,38 @@ export class ArmourRig {
         if (!cull) piece.frontSideCulled = false;
         const srcMat = src.material as THREE.MeshStandardMaterial;
         const isGlow = !srcMat.map && srcMat.emissive && srcMat.emissive.getHex() !== 0;
-        // Photoreal painted metal: a physical material with a clearcoat layer
-        // (car-paint over the gold/red metalflake) instead of plain metalness.
-        // Texture maps carry over by reference from the source material.
+        const matName = srcMat.name ?? "";
+        const isSilver = /silver/i.test(matName);
+        const isGlass = /glass/i.test(matName);
+        // Photoreal painted armour. The GLB authors the paint as full metal
+        // (metalnessMap B ~= 0.98) with a very smooth roughness map
+        // (G ~= 0.18-0.30): rendered literally that is a dark mirror - in a
+        // dim room the suit turns chrome-black with no diffuse colour at
+        // all (the exact failure in the user's screenshot). Painted metal
+        // must be dielectric: drop the metalness scalar so the colour comes
+        // from the diffuse map under the scene lights, raise the roughness
+        // scalar so the map lands near 0.3-0.45 instead of 0.1, and let a
+        // clearcoat layer carry the glossy car-paint highlight. The silver
+        // under-suit stays genuinely metallic. Glass keeps its authored
+        // transparency (opacity 0) instead of turning into an opaque disc.
         const mat: THREE.MeshStandardMaterial = isGlow
           ? srcMat.clone()
           : new THREE.MeshPhysicalMaterial({
+              name: matName,
               color: srcMat.color.clone(),
               map: srcMat.map,
               metalnessMap: srcMat.metalnessMap,
               roughnessMap: srcMat.roughnessMap,
               normalMap: srcMat.normalMap,
               normalScale: srcMat.normalScale.clone(),
-              metalness: srcMat.metalness,
-              roughness: srcMat.roughness,
-              clearcoat: 0.55,
-              clearcoatRoughness: 0.32,
+              metalness: isGlass ? srcMat.metalness : isSilver ? 0.9 : 0.32,
+              roughness: isGlass ? srcMat.roughness : isSilver ? 1.35 : 1.6,
+              transparent: srcMat.transparent,
+              opacity: srcMat.opacity,
+              alphaTest: srcMat.alphaTest,
+              depthWrite: srcMat.depthWrite,
+              clearcoat: isGlass ? 0 : 0.55,
+              clearcoatRoughness: 0.3,
             });
         mat.side = cull ? THREE.FrontSide : THREE.DoubleSide;
         if (isGlow) {
@@ -285,9 +301,10 @@ export class ArmourRig {
           mat.roughness = 0.25;
           piece.glows.push(mat);
         } else {
-          mat.envMapIntensity = 1.0;
-          mat.roughness = Math.min(mat.roughness, 0.55);
-          mat.metalness = Math.max(mat.metalness, 0.7);
+          mat.envMapIntensity = isGlass ? 1 : isSilver ? 1.15 : 0.85;
+          // The authored albedo is dark (deep red ~107,35,35 mean); a mild
+          // lift keeps the paint rich rather than muddy under ACES.
+          if (!isGlass) mat.color.multiplyScalar(isSilver ? 1.05 : 1.18);
           mat.emissive = new THREE.Color(0, 0, 0);
           mat.emissiveIntensity = 1;
           piece.metals.push(mat);
@@ -994,7 +1011,7 @@ export class ArmourRig {
       }
       if (!piece.glows.length) continue;
       let level = 1;
-      if (piece.name === "arc_reactor") level = this.reactorLevel * (0.9 + 0.1 * Math.sin(time * 3.2));
+      if (piece.name === "arc_reactor") level = Math.min(1.1, this.reactorLevel) * (0.9 + 0.1 * Math.sin(time * 3.2));
       else if (piece.name === "faceplate") level = this.eyeLevel;
       else if (piece.name === "hand_L") level = 0.35 + this.palmLevel.L * 4;
       else if (piece.name === "hand_R") level = 0.35 + this.palmLevel.R * 4;

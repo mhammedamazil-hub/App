@@ -150,6 +150,16 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
   const rp = (rig as any).restPalmN.L as THREE.Vector3;
   const expect = new THREE.Vector3(...meta.palmNormal_L!);
   check("rig adopts measured palm normal", rp.distanceTo(expect) < 1e-3, rp.toArray().map((x) => x.toFixed(3)).join(","));
+  // Paint must be dielectric: the GLB authors metalness ~0.98 + roughness
+  // ~0.2 which renders as a dark chrome mirror with no colour (user report).
+  const redMat = rig.pieces.get("chest")?.meshes.map((m) => m.material as THREE.MeshStandardMaterial).find((m) => /red/i.test(m.name));
+  check("red paint is dielectric (metalness<=0.4, roughness scalar>=1 for map lift)",
+    !!redMat && redMat.metalness <= 0.4 && redMat.roughness >= 1,
+    redMat ? `${redMat.name} m=${redMat.metalness} r=${redMat.roughness}` : "none");
+  const glassMat = rig.pieces.get("arc_reactor")?.meshes.map((m) => m.material as THREE.MeshStandardMaterial).find((m) => /glass/i.test(m.name));
+  check("glass reactor cover keeps authored transparency",
+    !!glassMat && glassMat.transparent && glassMat.opacity === 0,
+    glassMat ? `opacity=${glassMat.opacity} transparent=${glassMat.transparent}` : "none");
 
   const tracker = new BodyTracker(meta);
   const J = meta.joints;
