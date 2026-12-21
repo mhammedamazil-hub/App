@@ -44,7 +44,7 @@ set("elbow_R", -0.28, 1.19, 0); set("wrist_R", -0.31, 0.93, 0);
 set("knee_L", 0.12, 0.55, 0); set("knee_R", -0.12, 0.55, 0);
 set("ankle_L", 0.13, 0.08, 0); set("ankle_R", -0.13, 0.08, 0);
 
-const tracker = new mod.PoseTracker(rest, 1280, 720, 1.047);
+const tracker = mod.createPoseTracker(rest, 1280, 720, 1.047);
 const norm = new Array(33 * 3).fill(0.5);
 const vis = new Array(33).fill(1);
 const setLm = (i, x, y) => { norm[i * 3] = x; norm[i * 3 + 1] = y; norm[i * 3 + 2] = 0; };

@@ -73,7 +73,7 @@ async function loadCpp(meta: ArmourMeta, vw: number, vh: number) {
     const j = (meta.joints as any)[n] as [number, number, number] | undefined;
     restFlat.push(j?.[0] ?? 0, j?.[1] ?? 0, j?.[2] ?? 0);
   }
-  cppPose = new cpp.PoseTracker(restFlat, vw, vh, 1.047);
+  cppPose = cpp.createPoseTracker(restFlat, vw, vh, 1.047);
   cppHands = { L: new cpp.HandTracker(), R: new cpp.HandTracker() };
   cppCv = new cpp.CvPipeline();
   cppCv.init("/haarcascade_frontalface_default.xml");

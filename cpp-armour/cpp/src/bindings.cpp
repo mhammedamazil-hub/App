@@ -16,8 +16,36 @@ std::vector<float> quatVec(const PoseFrame& f) {
   return {f.headQuat[0], f.headQuat[1], f.headQuat[2], f.headQuat[3]};
 }
 
-FaceBox cvProcess(CvPipeline& self, const std::vector<uint8_t>& rgba, int w, int h) {
-  if (w <= 0 || h <= 0 || (int)rgba.size() < w * h * 4) return FaceBox{};
+std::vector<float> toFloatVec(const val& v) {
+  std::vector<float> out;
+  if (v.isUndefined() || v.isNull()) return out;
+  const unsigned n = v["length"].as<unsigned>();
+  out.reserve(n);
+  for (unsigned i = 0; i < n; ++i) out.push_back(v[i].as<float>());
+  return out;
+}
+
+std::vector<uint8_t> toByteVec(const val& v) {
+  std::vector<uint8_t> out;
+  if (v.isUndefined() || v.isNull()) return out;
+  const unsigned n = v["length"].as<unsigned>();
+  out.reserve(n);
+  for (unsigned i = 0; i < n; ++i) out.push_back(v[i].as<uint8_t>());
+  return out;
+}
+
+PoseFrame poseUpdate(PoseTracker& self, const val& norm, const val& vis, const val& world, float dt) {
+  return self.update(toFloatVec(norm), toFloatVec(vis), toFloatVec(world), dt);
+}
+
+HandFrame handUpdate(HandTracker& self, const val& lm, float dt) {
+  return self.update(toFloatVec(lm), dt);
+}
+
+FaceBox cvProcess(CvPipeline& self, const val& rgbaV, int w, int h) {
+  if (w <= 0 || h <= 0) return FaceBox{};
+  const std::vector<uint8_t> rgba = toByteVec(rgbaV);
+  if ((int)rgba.size() < w * h * 4) return FaceBox{};
   return self.processFrame(rgba.data(), w, h);
 }
 
@@ -43,9 +71,7 @@ EMSCRIPTEN_BINDINGS(cpp_armour) {
       .property("valid", &PoseFrame::valid)
       .property("confidence", &PoseFrame::confidence);
 
-  class_<PoseTracker>("PoseTracker")
-      .constructor<const std::vector<float>&, int, int, float>()
-      .function("update", &PoseTracker::update);
+  class_<PoseTracker>("PoseTracker").function("update", &poseUpdate);
 
   class_<HandFrame>("HandFrame")
       .function("fingerCurl", &handCurlVec)
@@ -55,7 +81,7 @@ EMSCRIPTEN_BINDINGS(cpp_armour) {
 
   class_<HandTracker>("HandTracker")
       .constructor<>()
-      .function("update", &HandTracker::update);
+      .function("update", &handUpdate);
 
   class_<FaceBox>("FaceBox")
       .property("found", &FaceBox::found)
@@ -71,6 +97,12 @@ EMSCRIPTEN_BINDINGS(cpp_armour) {
       .function("init", &CvPipeline::init)
       .function("ready", &CvPipeline::ready)
       .function("processFrame", &cvProcess);
+
+  function("createPoseTracker",
+           +[](const val& rest, int w, int h, float fov) {
+             return new PoseTracker(toFloatVec(rest), w, h, fov);
+           },
+           rvp::take_ownership);
 
   function("version", +[]() { return std::string("cpp-armour 1.0 (OpenCV + C++ tracker, Emscripten)"); });
   function("jointNames", +[]() {
