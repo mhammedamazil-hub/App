@@ -1,3 +1,4 @@
+import { assetPath } from "@/config/paths";
 import type {
   HandLandmarker,
   HandLandmarkerResult,
@@ -10,9 +11,9 @@ import type {
 // URLs below are only a fallback for checkouts where `python backend/main.py
 // setup` has not been run (their .task models are not committed): inference
 // still runs fully on-device, only the static model file is fetched.
-export const WASM_BASE = "/mediapipe/wasm";
-export const POSE_MODEL_URL = "/models/pose/pose_landmarker_lite.task";
-export const HAND_MODEL_URL = "/models/hands/hand_landmarker.task";
+export const WASM_BASE = assetPath("/mediapipe/wasm");
+export const POSE_MODEL_URL = assetPath("/models/pose/pose_landmarker_lite.task");
+export const HAND_MODEL_URL = assetPath("/models/hands/hand_landmarker.task");
 export const WASM_CDN_BASE = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm";
 export const POSE_MODEL_REMOTE_URL =
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task";
@@ -53,6 +54,38 @@ export interface HandDetection {
 }
 
 /** A square search window in unmirrored video pixels. */
+/** Detector confidence thresholds (runtime parameters; see DEFAULT_CONFIG.vision). */
+export interface VisionThresholds {
+  poseDetectionConfidence: number;
+  poseTrackingConfidence: number;
+  handDetectionConfidence: number;
+  handTrackingConfidence: number;
+}
+
+export const DEFAULT_VISION_THRESHOLDS: VisionThresholds = {
+  poseDetectionConfidence: 0.5,
+  poseTrackingConfidence: 0.5,
+  handDetectionConfidence: 0.35,
+  handTrackingConfidence: 0.35,
+};
+
+/**
+ * Validate detector thresholds from config: non-finite/non-numeric values fall
+ * back to the defaults, finite values are clamped to [0.05, 0.95] so a bad
+ * config can change sensitivity but never disable a detector (0) or make it
+ * unreachable (1).
+ */
+export function clampThresholds(t: VisionThresholds): VisionThresholds {
+  const pick = (v: number, fallback: number) =>
+    typeof v === "number" && Number.isFinite(v) ? clamp(v, 0.05, 0.95) : fallback;
+  return {
+    poseDetectionConfidence: pick(t.poseDetectionConfidence, DEFAULT_VISION_THRESHOLDS.poseDetectionConfidence),
+    poseTrackingConfidence: pick(t.poseTrackingConfidence, DEFAULT_VISION_THRESHOLDS.poseTrackingConfidence),
+    handDetectionConfidence: pick(t.handDetectionConfidence, DEFAULT_VISION_THRESHOLDS.handDetectionConfidence),
+    handTrackingConfidence: pick(t.handTrackingConfidence, DEFAULT_VISION_THRESHOLDS.handTrackingConfidence),
+  };
+}
+
 export interface HandSearchRegion {
   /** null is allowed for an automatic full-frame-seeded crop */
   side: "L" | "R" | null;
@@ -123,7 +156,12 @@ export class VisionPipeline {
     { side: null, x: 0, y: 0, radius: 64 },
   ];
 
-  async init(segmentation: boolean, onStatus: (s: string) => void) {
+  async init(
+    segmentation: boolean,
+    onStatus: (s: string) => void,
+    thresholds: VisionThresholds = DEFAULT_VISION_THRESHOLDS,
+  ) {
+    const th = clampThresholds(thresholds);
     onStatus("Checking tracking model files…");
     // Local files first (the committed/offline path); remote fallbacks only
     // when a local file is absent, so a fresh checkout still runs.
@@ -153,9 +191,9 @@ export class VisionPipeline {
         baseOptions: { modelAssetPath: poseModelUrl, delegate },
         runningMode: "VIDEO",
         numPoses: 1,
-        minPoseDetectionConfidence: 0.5,
-        minPosePresenceConfidence: 0.5,
-        minTrackingConfidence: 0.5,
+        minPoseDetectionConfidence: th.poseDetectionConfidence,
+        minPosePresenceConfidence: th.poseDetectionConfidence,
+        minTrackingConfidence: th.poseTrackingConfidence,
         outputSegmentationMasks: segmentation,
       });
       onStatus(`Loading hand landmarker (${delegate})…`);
@@ -165,11 +203,9 @@ export class VisionPipeline {
           baseOptions: { modelAssetPath: handModelUrl, delegate },
           runningMode: "VIDEO",
           numHands: 2,
-          // A slightly lower threshold is intentional: the zoomed wrist crops
-          // recover small hands that the full-frame detector misses at distance.
-          minHandDetectionConfidence: 0.35,
-          minHandPresenceConfidence: 0.35,
-          minTrackingConfidence: 0.35,
+          minHandDetectionConfidence: th.handDetectionConfidence,
+          minHandPresenceConfidence: th.handDetectionConfidence,
+          minTrackingConfidence: th.handTrackingConfidence,
         });
       } catch (e) {
         pose.close();
@@ -221,7 +257,13 @@ export class VisionPipeline {
     this.pose.detectForVideo(video, this.poseTs, (res: PoseLandmarkerResult) => {
       const lm = res.landmarks[0];
       const wl = res.worldLandmarks[0];
-      if (!lm || !wl) return;
+      // Validate shapes before touching them: MediaPipe is an opaque WASM
+      // boundary, and a malformed/truncated result must read as "no pose",
+      // never as garbage coordinates downstream.
+      if (!lm || !wl || lm.length !== 33 || wl.length !== 33) return;
+      for (let i = 0; i < 33; i++) {
+        if (!lm[i] || !wl[i]) return;
+      }
       pf.found = true;
       for (let i = 0; i < 33; i++) {
         const a = lm[i];
@@ -248,11 +290,13 @@ export class VisionPipeline {
   private copyMask(m: MPMask) {
     const w = m.width;
     const h = m.height;
+    if (!(w > 0) || !(h > 0)) return;
     const step = w >= 480 ? 4 : w >= 240 ? 2 : 1;
     const ow = Math.floor(w / step);
     const oh = Math.floor(h / step);
     if (!this.maskData || this.maskData.length !== ow * oh) this.maskData = new Uint8Array(ow * oh);
     const src = m.getAsFloat32Array();
+    if (!src || src.length < w * h) return;
     const dst = this.maskData;
     for (let y = 0; y < oh; y++) {
       const row = y * step * w;
@@ -289,10 +333,11 @@ export class VisionPipeline {
   private writeLandmarks(res: HandLandmarkerResult, k: number, out: HandDetection, region?: HandSearchRegion, videoW = 1, videoH = 1, crop?: { x: number; y: number; size: number }) {
     const lm = res.landmarks[k];
     const wl = res.worldLandmarks[k];
-    if (!lm || !wl) return false;
+    if (!lm || !wl || lm.length !== 21 || wl.length !== 21) return false;
     for (let i = 0; i < 21; i++) {
       const a = lm[i];
       const b = wl[i];
+      if (!a || !b) return false;
       if (crop) {
         // ROI landmarks are normalised to the crop. Convert them back to the
         // original image, including the crop's scale for normalized z.

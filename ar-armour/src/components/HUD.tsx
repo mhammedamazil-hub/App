@@ -164,10 +164,10 @@ export default function HUD(p: Props) {
             <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-white/70">
               <span className="hud-label text-left">POSE</span>
               <span>
-                {m.poseFps}/s · {m.poseMs.toFixed(0)}ms
+                {m.poseFps}/s · {m.poseMs.toFixed(0)}ms · p95 {m.poseMs95.toFixed(0)}ms
               </span>
               <span className="hud-label text-left">HANDS</span>
-              <span>{m.handMs.toFixed(0)}ms</span>
+              <span>{m.handMs.toFixed(0)}ms · p95 {m.handMs95.toFixed(0)}ms</span>
               <span className="hud-label text-left">GPU</span>
               <span>
                 {m.delegate} · {m.drawCalls}dc

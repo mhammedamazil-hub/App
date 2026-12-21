@@ -3,7 +3,7 @@ const status = document.querySelector('#status');
 const vaultStatus = document.querySelector('#vault-status');
 const input = document.querySelector('#file-input');
 const list = document.querySelector('#files');
-const cards = [...document.querySelectorAll('a.card')];
+const cards = [...document.querySelectorAll('a.card:not([data-no-offline])')];
 let registration;
 let activeRequest = null;
 

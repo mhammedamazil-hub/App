@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_CONFIG, mergeConfig, QUALITY_PRESETS, type AppConfig } from "@/config/defaults";
+import { assetPath } from "@/config/paths";
 import type { AREngine, EngineErrorKind, EngineMetrics, EngineSettings } from "@/core/AREngine";
 import HUD, { type Phase, type UiError } from "./HUD";
 
@@ -63,7 +64,7 @@ export default function ARExperience() {
   }, [stage]);
 
   useEffect(() => {
-    fetch("/api/config", { cache: "no-store" })
+    fetch(assetPath("/api/config"), { cache: "no-store" })
       .then((r) => r.json())
       .then((j: { source?: string; config?: unknown }) => {
         const cfg = mergeConfig(DEFAULT_CONFIG, j.config);

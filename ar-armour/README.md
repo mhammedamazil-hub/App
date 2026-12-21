@@ -12,7 +12,7 @@ you turn around, detaches on command, and fires a palm repulsor.
 > zero-direction guards in the limb IK so a collapsed segment cannot poison a
 > bone quaternion with NaN, palm/reactor normals measured from the model's own
 > emissive discs, and helmet hinge offsets that scale with the measured head.
-> `npm test` covers these (25 headless checks).
+> `npm test` covers these (28 headless checks).
 
 No cloud vision, no paid APIs, no APK, no root, no database, no `.env`.
 
@@ -107,6 +107,7 @@ public/models/pose/      pose_landmarker_lite.task (fetched by `backend/main.py 
 public/models/hands/     hand_landmarker.task (fetched by `backend/main.py setup`)
 public/mediapipe/wasm/   MediaPipe WASM runtime (served locally, committed)
 tests/mark85.test.ts     headless maths/asset tests (`npm test`)
+scripts/build-pages.sh   static-export build for GitHub Pages
 ```
 
 ---
@@ -162,7 +163,7 @@ npm install
 python backend/main.py check        # verifies Python, Node, assets, models
 python backend/main.py setup        # (re)downloads models + copies the WASM runtime if missing
 python backend/main.py convert      # rebuild mark85_parts.glb from source/ (optional)
-npm test                            # headless maths/asset tests (25 checks)
+npm test                            # headless maths/asset tests (28 checks)
 npm run dev -- --hostname 127.0.0.1 # then open http://localhost:3000 in Chrome on the tablet
 python backend/main.py serve        # optional: config service on 127.0.0.1:8765
 ```
@@ -205,6 +206,7 @@ to save GPU readback cost.
 |---|---|
 | Mark 85 conversion (dominant-bone split, 29 pieces, 640k→94k triangles, 1.80 m normalisation) | **Implemented + tested** (converter re-run; bounds match three.js skinned bounds of the source scaled to metres; `npm test` loads the result in three.js) |
 | Next.js type-gen, TypeScript, production build, server health | **Implemented + tested** in the build sandbox |
+| Static export for GitHub Pages (subpath base path; server-only `/api/*` stashed during export) | **Implemented + tested** (export builds; GLB/meta/WASM verified serving under `/App/ar-armour/`) |
 | Python backend (check / setup / serve, config validation) | **Implemented + tested** in the build sandbox |
 | Tracker maths on synthetic MediaPipe-format frames: median metric depth (2.641 m vs 2.6 m true, and unchanged with one corrupt segment), FRONT facing, lock/confidence | **Tested headlessly (Node, `npm test`)** |
 | Rig: rest pose maps exactly for torso/limbs (helmet onto its measured anchor), measured palm normals adopted, zero-length limb cannot NaN a bone | **Tested headlessly (`npm test`)** |
@@ -231,7 +233,33 @@ Known limitations:
 
 ---
 
-## 8. Attribution
+## 8. GitHub Pages deployment
+
+The repo-root workflow `.github/workflows/pages.yml` ("Deploy site + AR Armour
+to GitHub Pages") deploys this app as a static export under
+`/<repository>/ar-armour/` alongside the Craft apps launcher. It triggers on
+pushes to `main` that touch `ar-armour/**` (or the workflow/site/scripts) and
+can be run manually from the Actions tab.
+
+- `scripts/build-pages.sh [basePath]` builds the export locally
+  (`NEXT_STATIC_EXPORT=1`, `NEXT_PUBLIC_BASE_PATH=<basePath>`, default
+  `/App/ar-armour`); the CI job copies `out/` to `_site/ar-armour/`.
+- `basePath` prefixes all `_next` assets; files under `public/` are
+  referenced through `assetPath()` (`src/config/paths.ts`), so the same build
+  works at the origin root locally and under a subpath when hosted.
+- The `/api/*` routes are server-only (optional local Python backend), so the
+  build script stashes them aside during export and restores them afterwards.
+  Hosted, the config fetch 404s and the app uses its built-in defaults — the
+  same fallback as running without the backend locally.
+- Inference stays on-device; when the `.task` models are not present the
+  browser fetches the pinned MediaPipe model files from the fallback URLs
+  (see `src/vision/landmarker.ts`).
+- Detector confidence thresholds are runtime config (`config.vision` in
+  `src/config/defaults.ts`), validated and clamped to [0.05, 0.95] before use.
+  The HUD shows p95 inference latency next to the EMA values — watch the p95,
+  not the mean, for spikes and thermal throttling on long sessions.
+
+## 9. Attribution
 
 Armour model: **“Iron-Man Mark 85 | Rigged”** by **9A Films / Nihar Arora**
 (Sketchfab), licensed **CC-BY-4.0**. Split into pieces, normalised to metres,

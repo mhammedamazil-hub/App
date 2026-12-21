@@ -81,6 +81,18 @@ export interface AppConfig {
   };
   armour: { bulk: number; headBulk: number; hideBody: boolean };
   tracking: { holdMs: number; minVisibility: number };
+  /**
+   * MediaPipe detector confidence thresholds, exposed as runtime parameters
+   * (instead of being buried in the landmarker setup) so they can be tuned
+   * per device without a rebuild: lower = more sensitive but more false
+   * positives. Defaults preserve the previously hard-coded values.
+   */
+  vision: {
+    poseDetectionConfidence: number;
+    poseTrackingConfidence: number;
+    handDetectionConfidence: number;
+    handTrackingConfidence: number;
+  };
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
@@ -108,6 +120,14 @@ export const DEFAULT_CONFIG: AppConfig = {
   // over that measured head size, so the shell can never float above the skull.
   armour: { bulk: 1.12, headBulk: 1.12, hideBody: true },
   tracking: { holdMs: 1200, minVisibility: 0.35 },
+  vision: {
+    poseDetectionConfidence: 0.5,
+    poseTrackingConfidence: 0.5,
+    // Hand thresholds are deliberately lower: the zoomed wrist crops recover
+    // small/distant hands that the full-frame detector misses at distance.
+    handDetectionConfidence: 0.35,
+    handTrackingConfidence: 0.35,
+  },
 };
 
 /** Deep-merge only keys that exist in `base` and have the same primitive type. */

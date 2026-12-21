@@ -3,6 +3,7 @@ import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment
 import { SuitController, type SuitState } from "@/animations/assembly";
 import { HelmetController } from "@/animations/helmet";
 import { QUALITY_PRESETS, type AppConfig, type QualityLevel } from "@/config/defaults";
+import { assetPath } from "@/config/paths";
 import { GestureEngine, type GestureStatus } from "@/gestures/gestures";
 import { ArmourRig } from "@/rendering/armourRig";
 import { BackgroundCompositor } from "@/rendering/background";
@@ -42,6 +43,9 @@ export interface EngineMetrics {
   poseFps: number;
   poseMs: number;
   handMs: number;
+  /** 95th-percentile inference latency over the recent window (ms). */
+  poseMs95: number;
+  handMs95: number;
   renderScale: number;
   pixels: string;
   drawCalls: number;
@@ -81,6 +85,13 @@ export interface EngineMetrics {
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const ema = (prev: number, v: number, k = 0.15) => (prev ? prev + (v - prev) * k : v);
+
+/** 95th percentile of a latency ring buffer (0 when empty). */
+function p95(buf: Float32Array, count: number): number {
+  if (count <= 0) return 0;
+  const sorted = Array.from(buf.subarray(0, count)).sort((a, b) => a - b);
+  return sorted[Math.min(count - 1, Math.floor(count * 0.95))] ?? 0;
+}
 const smooth = (x: number, a: number, b: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
   return t * t * (3 - 2 * t);
@@ -133,6 +144,15 @@ export class AREngine {
   private lastVideoTime = -1;
   private poseCount = 0;
   private handMark = 0;
+  // Rolling inference-latency windows (ring buffers) for p95 HUD reporting:
+  // means hide the spikes that make AR feel broken and the slow drift caused
+  // by thermal throttling, percentiles do not.
+  private poseLatencies = new Float32Array(150);
+  private poseLatencyWrite = 0;
+  private poseLatencyCount = 0;
+  private handLatencies = new Float32Array(150);
+  private handLatencyWrite = 0;
+  private handLatencyCount = 0;
   private poseFps: number;
   private adaptiveFactor = 1;
   private fpsEma = 0;
@@ -234,6 +254,8 @@ export class AREngine {
       poseFps: 0,
       poseMs: 0,
       handMs: 0,
+      poseMs95: 0,
+      handMs95: 0,
       renderScale: 1,
       pixels: "",
       drawCalls: 0,
@@ -304,16 +326,16 @@ export class AREngine {
     onStatus("Loading armour geometry…");
     let meta: ArmourMeta;
     try {
-      const res = await fetch("/armour/armour_meta.json", { cache: "no-cache" });
+      const res = await fetch(assetPath("/armour/armour_meta.json"), { cache: "no-cache" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       meta = (await res.json()) as ArmourMeta;
     } catch (e) {
       throw new EngineError("asset", `Required asset missing: /armour/armour_meta.json (${errText(e)})`);
     }
     try {
-      await this.rig.load("/armour/mark85_parts.glb", meta);
+      await this.rig.load(assetPath("/armour/mark85_parts.glb"), meta);
     } catch (e) {
-      throw new EngineError("asset", `Armour model failed to load: /armour/mark85_parts.glb (${errText(e)})`);
+      throw new EngineError("asset", `Armour model failed to load: ${assetPath("/armour/mark85_parts.glb")} (${errText(e)})`);
     }
     this.metrics.culledPieces = this.rig.culledPieces;
     this.metrics.pieces = this.rig.pieceNames.length;
@@ -322,7 +344,7 @@ export class AREngine {
     this.tracker.holdMs = this.config.tracking.holdMs;
     this.tracker.minVis = this.config.tracking.minVisibility;
     try {
-      await this.vision.init(this.settings.hideBody, onStatus);
+      await this.vision.init(this.settings.hideBody, onStatus, this.config.vision);
     } catch (e) {
       throw new EngineError("models", e instanceof VisionError ? e.message : `Tracking models failed to load: ${errText(e)}`);
     }
@@ -496,6 +518,10 @@ export class AREngine {
           gotMask = true;
         }
         this.metrics.poseMs = ema(this.metrics.poseMs, this.vision.lastPoseMs);
+        this.poseLatencies[this.poseLatencyWrite % this.poseLatencies.length] = this.vision.lastPoseMs;
+        this.poseLatencyWrite++;
+        this.poseLatencyCount = Math.min(this.poseLatencyCount + 1, this.poseLatencies.length);
+        this.metrics.poseMs95 = p95(this.poseLatencies, this.poseLatencyCount);
       } else if (fresh && this.settings.hands && this.poseCount - this.handMark >= preset.handEvery) {
         // Small/distant hands get an upscaled wrist crop; nearby hands keep the
         // cheaper full-frame path when it is already reliable.
@@ -506,6 +532,10 @@ export class AREngine {
         inferred = true;
         tracker.updateHands(this.vision.handsOut, n, now);
         this.metrics.handMs = ema(this.metrics.handMs, this.vision.lastHandMs);
+        this.handLatencies[this.handLatencyWrite % this.handLatencies.length] = this.vision.lastHandMs;
+        this.handLatencyWrite++;
+        this.handLatencyCount = Math.min(this.handLatencyCount + 1, this.handLatencies.length);
+        this.metrics.handMs95 = p95(this.handLatencies, this.handLatencyCount);
       }
     } catch (e) {
       console.error("[engine] inference error", e);

@@ -1,4 +1,4 @@
-name: Deploy Craft apps to GitHub Pages
+name: Deploy site + AR Armour to GitHub Pages
 
 on:
   push:
@@ -8,6 +8,7 @@ on:
       - 'scripts/**'
       - 'site/**'
       - 'tests/**'
+      - 'ar-armour/**'
   workflow_dispatch:
 
 permissions:
@@ -33,6 +34,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/prepare-site.sh
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ar-armour/package-lock.json
+      - name: Build and add Mark 85 AR app
+        env:
+          NEXT_STATIC_EXPORT: '1'
+          NEXT_PUBLIC_BASE_PATH: /${{ github.event.repository.name }}/ar-armour
+        run: |
+          bash ar-armour/scripts/build-pages.sh "/${{ github.event.repository.name }}/ar-armour"
+          cp -r ar-armour/out _site/ar-armour
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

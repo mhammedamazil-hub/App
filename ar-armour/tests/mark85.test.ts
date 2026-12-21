@@ -4,6 +4,7 @@
  *
  * Covers:
  *  - armour_meta.json structure (29 named pieces, measured palm/reactor normals)
+ *  - base-path asset prefixing + detector-threshold clamping (Pages subpath safety)
  *  - OneEuro derivative-spike clamp (a 1-frame teleport on tiny dt must not
  *    blow the adaptive cutoff open)
  *  - robustMedianDepth (one corrupt segment must not drag depth)
@@ -27,6 +28,9 @@ g.ProgressEvent = class { type: string; constructor(t: string, i: object) { this
 import type { ArmourMeta } from "@/tracking/skeleton";
 import type { PoseFrame } from "@/vision/landmarker";
 import type { BodyTracker as BodyTrackerInstance } from "@/tracking/bodyTracker";
+import { assetPath, BASE_PATH } from "@/config/paths";
+import { clampThresholds, DEFAULT_VISION_THRESHOLDS } from "@/vision/landmarker";
+import { DEFAULT_CONFIG } from "@/config/defaults";
 
 const { OneEuro } = await import("@/tracking/oneEuro");
 const { BodyTracker, robustMedianDepth } = await import("@/tracking/bodyTracker");
@@ -194,6 +198,28 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
   check("zero-length limb segment keeps quaternion finite", [bq.x, bq.y, bq.z, bq.w].every(Number.isFinite),
     [bq.x, bq.y, bq.z, bq.w].map((x) => x.toFixed(3)).join(","));
   rig.dispose();
+}
+
+{
+  const clamped = clampThresholds({
+    poseDetectionConfidence: 0,
+    poseTrackingConfidence: 2,
+    handDetectionConfidence: Number.NaN,
+    handTrackingConfidence: 0.35,
+  });
+  check("clampThresholds clamps finite values into [0.05, 0.95] and defaults non-finite ones",
+    clamped.poseDetectionConfidence === 0.05 &&
+    clamped.poseTrackingConfidence === 0.95 &&
+    clamped.handDetectionConfidence === DEFAULT_VISION_THRESHOLDS.handDetectionConfidence &&
+    clamped.handTrackingConfidence === 0.35,
+    JSON.stringify(clamped));
+  check("assetPath is identity when no base path is configured (local dev)",
+    BASE_PATH === "" && assetPath("/armour/mark85_parts.glb") === "/armour/mark85_parts.glb" && assetPath("armour/x.bin") === "/armour/x.bin",
+    BASE_PATH || "(empty)");
+  check("default config exposes sane vision thresholds",
+    DEFAULT_CONFIG.vision.poseDetectionConfidence > 0 &&
+    DEFAULT_CONFIG.vision.handDetectionConfidence < DEFAULT_CONFIG.vision.poseDetectionConfidence,
+    JSON.stringify(DEFAULT_CONFIG.vision));
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);
