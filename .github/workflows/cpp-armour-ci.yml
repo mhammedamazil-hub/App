@@ -1,0 +1,73 @@
+name: cpp-armour CI
+
+on:
+  pull_request:
+    paths:
+      - 'cpp-armour/**'
+      - '.github/actions/build-cpp-wasm/**'
+      - '.github/workflows/cpp-armour-ci.yml'
+      - '.github/workflows/pages.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'cpp-armour/**'
+      - '.github/actions/build-cpp-wasm/**'
+      - '.github/workflows/cpp-armour-ci.yml'
+      - '.github/workflows/pages.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  native-tests:
+    name: Native C++ tests (OpenCV via apt)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OpenCV + toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libopencv-dev cmake g++
+      - name: Build + run tests
+        run: |
+          if ! cmake -S cpp-armour/cpp -B cpp-armour/build-native -DCMAKE_BUILD_TYPE=Release > cmake.log 2>&1; then
+            grep -E "CMake Error|error" cmake.log | head -40 | sed 's/^/::error::/'
+            exit 1
+          fi
+          if ! cmake --build cpp-armour/build-native -j > build.log 2>&1; then
+            grep -E "error:" build.log | head -60 | sed 's/^/::error::/'
+            exit 1
+          fi
+          ./cpp-armour/build-native/armour_tests
+
+  wasm-build:
+    name: WASM build (Emscripten + OpenCV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/build-cpp-wasm
+        with:
+          output-dir: cpp-armour/wasm-out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpp-wasm
+          path: cpp-armour/wasm-out
+
+  wasm-smoke:
+    name: WASM smoke test (node)
+    needs: wasm-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: cpp-wasm
+          path: cpp-armour/wasm-out
+      - name: Smoke test the module
+        run: |
+          if ! node cpp-armour/tests/smoke.mjs cpp-armour/wasm-out > smoke.log 2>&1; then
+            grep -E "^FAIL|Error" smoke.log | head -40 | sed 's/^/::error::/'
+            cat smoke.log
+            exit 1
+          fi
+          cat smoke.log

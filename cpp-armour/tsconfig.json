@@ -1,0 +1,16 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "skipLibCheck": true,
+    "strict": true,
+    "esModuleInterop": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true,
+    "baseUrl": "..",
+    "paths": { "@/*": ["ar-armour/src/*"] }
+  },
+  "include": ["web/**/*.ts", "../ar-armour/src/rendering/armourRig.ts", "../ar-armour/src/tracking/*.ts"]
+}
