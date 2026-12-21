@@ -22,6 +22,9 @@ else()
 endif()
 
 if(EMSCRIPTEN)
+  # OpenCV headers use WASM SIMD intrinsics (always_inline) - every TU that
+  # includes them (and the final link) must be compiled with simd128.
+  add_compile_options(-msimd128)
   add_executable(cpp-armour src/bindings.cpp)
   target_link_libraries(cpp-armour PRIVATE armour_core armour_cv)
   # Build-tree OpenCVConfig may expose plain library names instead of targets;
@@ -42,6 +45,7 @@ if(EMSCRIPTEN)
     target_link_libraries(cpp-armour PRIVATE zlib)
   endif()
   target_link_options(cpp-armour PRIVATE
+    -msimd128
     --bind
     -O2
     -sMODULARIZE=1

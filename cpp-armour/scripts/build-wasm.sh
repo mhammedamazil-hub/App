@@ -44,6 +44,8 @@ if [ ! -f "$BUILD_DIR/lib/libopencv_core.a" ]; then
   cmake -S "$SRC_DIR" -B "$BUILD_DIR" \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_FLAGS="-msimd128" \
+    -DCMAKE_CXX_FLAGS="-msimd128" \
     -DBUILD_LIST=core,imgproc,objdetect,video \
     -DBUILD_SHARED_LIBS=OFF \
     -DBUILD_TESTS=OFF -DBUILD_PERF_TESTS=OFF -DBUILD_EXAMPLES=OFF -DBUILD_opencv_apps=OFF \
