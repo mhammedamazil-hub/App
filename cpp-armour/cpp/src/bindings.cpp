@@ -44,7 +44,7 @@ EMSCRIPTEN_BINDINGS(cpp_armour) {
       .property("confidence", &PoseFrame::confidence);
 
   class_<PoseTracker>("PoseTracker")
-      .constructor<const std::vector<float>&, int, int, float>("restJoints", "imageW", "imageH", "fovYRad")
+      .constructor<const std::vector<float>&, int, int, float>()
       .function("update", &PoseTracker::update);
 
   class_<HandFrame>("HandFrame")

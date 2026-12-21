@@ -29,7 +29,7 @@ runs:
         if bash cpp-armour/scripts/build-wasm.sh "${{ inputs.output-dir }}" > build-wasm.log 2>&1; then
           tail -20 build-wasm.log
         else
-          grep -E "error:|Error|FAILED|undefined" build-wasm.log | head -100 | sed 's/^/::error::/'
+          grep -E "error:|Error|FAILED|undefined|required from|bindings\.cpp:[0-9]+|tracker\.cpp:[0-9]+|cv_pipeline\.cpp:[0-9]+" build-wasm.log | head -120 | sed 's/^/::error::/'
           tail -40 build-wasm.log
           exit 1
         fi
