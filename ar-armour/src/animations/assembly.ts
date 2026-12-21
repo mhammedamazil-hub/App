@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { ArmourRig } from "@/rendering/armourRig";
 import { ASSEMBLY_SEQUENCE } from "@/tracking/skeleton";
+import type { AssemblyMode } from "@/config/defaults";
 
 export type SuitState = "UNARMOURED" | "ASSEMBLING" | "ARMOURED" | "DETACHING";
 
@@ -36,6 +37,11 @@ interface Flight {
   /** gyro-stabilisation wobble: axis + phase, amplitude decays to zero at dock */
   wobbleAxis: THREE.Vector3;
   wobblePhase: number;
+  /** nanotech: piece flows out of the chest reactor and grows liquid-style */
+  nano: boolean;
+  /** Mark-42 hesitation: piece overshoots, loops wide and re-approaches */
+  hesitate: boolean;
+  loopLane: THREE.Vector3;
 }
 
 /** Stable per-piece fold profile (hash of the piece name). */
@@ -131,6 +137,12 @@ export class SuitController {
   flights: Flight[] = [];
   onAttach: ((piece: string, pos: THREE.Vector3) => void) | null = null;
   onRelease: ((piece: string, pos: THREE.Vector3) => void) | null = null;
+  /** "normal" = pieces fly in and attach; "nanotech" = suit flows from the reactor */
+  mode: AssemblyMode = "normal";
+  /** normal-mode thruster ignition burst hook (fired at each piece's launch) */
+  onLaunch: ((piece: string, pos: THREE.Vector3) => void) | null = null;
+  /** nanotech particle-stream hook: reactor -> forming piece home over its flight */
+  onNanoFlow: ((piece: string, from: THREE.Vector3, to: THREE.Vector3, dur: number) => void) | null = null;
   onStateChange: ((s: SuitState) => void) | null = null;
 
   private t0 = 0;
@@ -189,6 +201,7 @@ export class SuitController {
   }
 
   private startAssembly(now: number, ctx: FrameContext) {
+    if (this.mode === "nanotech") return this.startNanoAssembly(now, ctx);
     this.flights = [];
     for (const [names, t] of ASSEMBLY_SEQUENCE) {
       for (const name of names) {
@@ -227,9 +240,21 @@ export class SuitController {
           done: false,
           launched: false,
           anchor: new THREE.Vector3(),
+          nano: false,
+          hesitate: false,
+          loopLane: new THREE.Vector3(),
           ...foldProfile(name),
         });
       }
+    }
+    // Mark 42 character: one piece (the right shin — the boot that always
+    // overshoots in the film) hesitates mid-flight, swings wide on thrusters
+    // and re-approaches before it docks.
+    const shy = this.flights.find((f) => f.piece === "shin_R") ?? this.flights[this.flights.length - 1];
+    if (shy) {
+      shy.hesitate = true;
+      shy.loopLane.set(rand(0.25, 0.45), rand(0.15, 0.3), rand(-0.1, 0.25));
+      if (shy.piece.endsWith("_R")) shy.loopLane.x *= -1;
     }
     for (const name of this.rig.pieceNames) this.rig.setPieceVisible(name, false);
     this.t0 = now;
@@ -237,7 +262,105 @@ export class SuitController {
     this.setState("ASSEMBLING", now);
   }
 
+  /**
+   * Nanotech (Mark 50): liquid-metal particles stream out of the chest
+   * reactor; each shell piece wells up at the reactor, flows outward along
+   * the body and swells into place. Order is by distance from the reactor —
+   * chest/torso first, extremities and helmet later, faceplate sealing last.
+   */
+  private startNanoAssembly(now: number, ctx: FrameContext) {
+    this.flights = [];
+    const reactorPos = this.rig.pieceCenter(this.rig.pieces.has("arc_reactor") ? "arc_reactor" : "chest", new THREE.Vector3());
+    const apex = new THREE.Vector3(ctx.hips.x, reactorPos.y, ctx.hips.z);
+    for (const name of this.rig.pieceNames) {
+      if (!this.rig.pieces.has(name) || name === "eyes") continue;
+      const P = this.rig.pieceCenter(name, new THREE.Vector3());
+      const dist = P.distanceTo(reactorPos);
+      const radial = new THREE.Vector3().subVectors(P, apex);
+      radial.y *= 0.25;
+      if (radial.lengthSq() < 1e-4) radial.set(0, 0.05, 0.12);
+      radial.normalize();
+      const p0 = new THREE.Vector3().subVectors(reactorPos, P);
+      p0.x += rand(-0.03, 0.03);
+      p0.y += rand(-0.03, 0.03);
+      p0.z += rand(-0.02, 0.02);
+      const c2 = radial.clone().multiplyScalar(rand(0.05, 0.11));
+      const c1 = p0.clone().multiplyScalar(0.55).addScaledVector(radial, rand(0.03, 0.08));
+      const spinAxis = spinAxisOf();
+      const face = name === "faceplate";
+      const head = name === "helmet" || name === "helmet_rear" || face;
+      this.flights.push({
+        piece: name,
+        start: Math.min(2.1, 0.12 + dist * 1.05) + (face ? 0.35 : 0),
+        dur: (head ? rand(0.95, 1.15) : rand(0.7, 0.95)) + dist * 0.18,
+        p0,
+        c1,
+        c2,
+        p3: new THREE.Vector3(),
+        q0: new THREE.Quaternion().setFromAxisAngle(spinAxis, rand(0.4, 1.3)),
+        spinAxis,
+        wobbleAxis: wobbleAxisOf(spinAxis, p0),
+        spin: rand(0.3, 0.9) * Math.PI * (Math.random() < 0.5 ? -1 : 1),
+        ease: easeInOutCubic,
+        done: false,
+        launched: false,
+        anchor: new THREE.Vector3(),
+        nano: true,
+        hesitate: false,
+        loopLane: new THREE.Vector3(),
+        ...foldProfile(name),
+      });
+    }
+    for (const name of this.rig.pieceNames) this.rig.setPieceVisible(name, false);
+    this.t0 = now;
+    this.progress = 0;
+    this.setState("ASSEMBLING", now);
+  }
+
+  /** Nanotech removal: the shell liquefies and streams back into the reactor, chest first. */
+  private startNanoDetach(now: number, ctx: FrameContext) {
+    this.flights = [];
+    const reactorPos = this.rig.pieceCenter(this.rig.pieces.has("arc_reactor") ? "arc_reactor" : "chest", new THREE.Vector3());
+    const apex = new THREE.Vector3(ctx.hips.x, reactorPos.y, ctx.hips.z);
+    for (const name of this.rig.pieceNames) {
+      if (!this.rig.pieces.has(name) || name === "eyes") continue;
+      const P = this.rig.pieceCenter(name, new THREE.Vector3());
+      const dist = P.distanceTo(reactorPos);
+      const p3 = new THREE.Vector3().subVectors(reactorPos, P);
+      const radial = new THREE.Vector3().subVectors(P, apex);
+      radial.y *= 0.25;
+      if (radial.lengthSq() < 1e-4) radial.set(0, 0.05, 0.12);
+      radial.normalize();
+      const spinAxis = spinAxisOf();
+      this.flights.push({
+        piece: name,
+        start: dist * 0.55,
+        dur: 0.65 + dist * 0.2,
+        p0: new THREE.Vector3(),
+        c1: radial.clone().multiplyScalar(0.05),
+        c2: p3.clone().multiplyScalar(0.5),
+        p3,
+        q0: new THREE.Quaternion(),
+        spinAxis,
+        wobbleAxis: wobbleAxisOf(spinAxis, p3),
+        spin: rand(0.3, 0.8) * Math.PI * (Math.random() < 0.5 ? -1 : 1),
+        ease: easeInOutCubic,
+        done: false,
+        launched: false,
+        anchor: P.clone(),
+        nano: true,
+        hesitate: false,
+        loopLane: new THREE.Vector3(),
+        ...foldProfile(name),
+      });
+    }
+    this.t0 = now;
+    this.progress = 1;
+    this.setState("DETACHING", now);
+  }
+
   private startDetach(now: number, ctx: FrameContext) {
+    if (this.mode === "nanotech") return this.startNanoDetach(now, ctx);
     this.flights = [];
     const seq = [...ASSEMBLY_SEQUENCE].reverse();
     seq.forEach(([names], idx) => {
@@ -269,6 +392,9 @@ export class SuitController {
           done: false,
           launched: false,
           anchor: P.clone(),
+          nano: false,
+          hesitate: false,
+          loopLane: new THREE.Vector3(),
           ...foldProfile(name),
         });
       }
@@ -329,18 +455,34 @@ export class SuitController {
         // Film physics: pieces gyro-stabilise and finish rotating well before
         // arrival (guided lock-on), then only translate in. Rotation is done
         // by ~62% of the flight; residual spin decays with it.
-        const er = easeOutCubic(Math.min(1, u * 1.6));
+        const er = easeOutCubic(Math.min(1, u * (f.hesitate ? 1.1 : 1.6)));
         // Thruster-correction wobble: visible mid-flight, zero at spawn/dock.
         const wobAmp = 0.05 * Math.sin(Math.PI * Math.min(1, u)) * (1 - er * 0.6);
         this.off.addScaledVector(f.wobbleAxis, Math.sin(t * 20 + f.wobblePhase) * wobAmp);
+        if (f.hesitate) {
+          // Overshoot loop: swing wide of the target, then commit and dock.
+          const lt = Math.min(1, Math.max(0, (u - 0.5) / 0.38));
+          this.off.addScaledVector(f.loopLane, Math.sin(lt * Math.PI));
+        }
+        if (!f.launched) {
+          f.launched = true;
+          rig.pieceCenter(f.piece, this.c);
+          this.sv.copy(this.c).add(this.off);
+          if (f.nano) this.onNanoFlow?.(f.piece, this.sv, this.c.clone(), f.dur);
+          else this.onLaunch?.(f.piece, this.sv);
+        }
         this.q.slerpQuaternions(f.q0, IDENT_Q, er);
         this.qs.setFromAxisAngle(f.spinAxis, f.spin * (1 - er));
         this.q.premultiply(this.qs);
         rig.pieceCenter(f.piece, this.c);
         // Foldable armour: pieces travel folded flat/small like collapsed
         // plates, then unfold in the last stretch and dock at full size.
-        const ft = easeOutCubic(Math.min(1, Math.max(0, (u - 0.45) / 0.55)));
-        this.foldScales(f, 1 - ft, ft);
+        if (f.nano) {
+          this.nanoScales(f, easeOutCubic(Math.min(1, u * 1.15)));
+        } else {
+          const ft = easeOutCubic(Math.min(1, Math.max(0, (u - 0.45) / 0.55)));
+          this.foldScales(f, 1 - ft, ft);
+        }
         // M = T(c + off) * R(q) * S(fold) * T(-c)
         this.m.makeRotationFromQuaternion(this.q);
         this.ms.makeScale(this.fs[0], this.fs[1], this.fs[2]);
@@ -372,8 +514,12 @@ export class SuitController {
         this.q.setFromAxisAngle(f.spinAxis, f.spin * e);
         rig.pieceCenter(f.piece, this.c);
         // Reverse fold: plates collapse flat as they leave the body.
-        const ft = easeInCubic(Math.min(1, u * 1.2));
-        this.foldScales(f, ft, 1 - ft);
+        if (f.nano) {
+          this.nanoScales(f, 1 - easeInOutCubic(Math.min(1, u * 1.1)));
+        } else {
+          const ft = easeInCubic(Math.min(1, u * 1.2));
+          this.foldScales(f, ft, 1 - ft);
+        }
         // M = T(anchor + off) * R(q) * S(fold) * T(-c) -> world-anchored
         this.m.makeRotationFromQuaternion(this.q);
         this.ms.makeScale(this.fs[0], this.fs[1], this.fs[2]);
@@ -397,6 +543,15 @@ export class SuitController {
   /** returns -(R * S * c): translation part of R * S * T(-c) */
   private rotMinus(q: THREE.Quaternion, c: THREE.Vector3) {
     return this.rm.copy(c).multiply(this.sv.set(this.fs[0], this.fs[1], this.fs[2])).applyQuaternion(q).multiplyScalar(-1);
+  }
+
+  /** Liquid nanotech growth: g 0->1 grows from a point at the reactor to full shell, flatten axis lagging. */
+  private nanoScales(f: Flight, g: number) {
+    const s = (0.02 + 0.98 * g) * (1 + 0.05 * Math.sin(Math.min(1, g * 1.1) * Math.PI));
+    const lag = 0.45 + 0.55 * g;
+    this.fs[0] = f.foldAxis === 0 ? s * lag : s;
+    this.fs[1] = f.foldAxis === 1 ? s * lag : s;
+    this.fs[2] = f.foldAxis === 2 ? s * lag : s;
   }
 
   /** Per-axis fold scales into this.fs. k=1 fully folded, k=0 docked/full size. */

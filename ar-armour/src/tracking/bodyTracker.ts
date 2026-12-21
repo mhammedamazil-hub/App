@@ -136,6 +136,8 @@ export interface HandState {
   curl: number;
   /** per-finger curl 0..1: [thumb, index, middle, ring, pinky] */
   fingerCurl: number[];
+  /** per-finger extended flags [thumb..pinky] from tip-reach ratios */
+  fingerExtended: boolean[];
   /** index extended while middle/ring/pinky are folded */
   pointing: boolean;
   fist: boolean;
@@ -339,6 +341,7 @@ export class BodyTracker {
       palmOffset: new THREE.Vector3(0, -0.05, 0),
       curl: 0,
       fingerCurl: [0, 0, 0, 0, 0],
+      fingerExtended: [true, true, true, true, true],
       pointing: false,
       fist: false,
       open: false,
@@ -1077,6 +1080,7 @@ export class BodyTracker {
       const b3 = p2.angleTo(p1);
       const fb = (b1 + b2 + b3) / 3;
       rawCurl[fi] = clamp((fb - 0.5) / 1.8, 0, 1);
+      h.fingerExtended[fi] = fi === 0 ? ratio > 1.12 : ratio > 1.5;
       if (fi > 0) {
         if (mc === 5) indexRatio = ratio;
         if (ratio < 1.25) curled++;
@@ -1087,9 +1091,9 @@ export class BodyTracker {
     // Light per-finger smoothing (same dt as the whole-hand filter).
     for (let fi = 0; fi < 5; fi++) {
       const prev = h.fingerCurl[fi];
-      // Fixed blend per update (not dt-scaled): at ~1-3 Hz hand updates a
-      // dt-based term saturates to ~1 and the fingers snap every pass.
-      const blend = stale ? 1 : 0.5;
+      // dt-aware blend clipped to [0.35, 0.9]: distant hands update rarely,
+      // so a fixed 0.5 lagged ~1 s behind; saturating to 1 made fingers snap.
+      const blend = stale ? 1 : clamp(0.35 + dt * 2.0, 0.35, 0.9);
       h.fingerCurl[fi] = prev + (rawCurl[fi] - prev) * blend;
     }
     h.curl = clamp(f.curl.filter(clamp((bend / 4 - 0.5) / 2.6, 0, 1), dt), 0, 1);

@@ -93,6 +93,10 @@ export class ArmourRig {
   readonly boneQ: THREE.Quaternion[];
   readonly rest: Record<string, THREE.Vector3> = {};
   readonly recoil: Record<Side, THREE.Vector3> = { L: new THREE.Vector3(), R: new THREE.Vector3() };
+  private mr2 = new THREE.Matrix4();
+  private fY = new THREE.Vector3();
+  private shadowMesh: THREE.Mesh | null = null;
+  private shadowMat: THREE.MeshBasicMaterial | null = null;
   /** last update dt — limb twist/direction smoothing is rate-adaptive, not per-frame */
   private rigDt = 1 / 60;
   bulk = 1.5;
@@ -255,7 +259,23 @@ export class ArmourRig {
         if (!cull) piece.frontSideCulled = false;
         const srcMat = src.material as THREE.MeshStandardMaterial;
         const isGlow = !srcMat.map && srcMat.emissive && srcMat.emissive.getHex() !== 0;
-        const mat = srcMat.clone();
+        // Photoreal painted metal: a physical material with a clearcoat layer
+        // (car-paint over the gold/red metalflake) instead of plain metalness.
+        // Texture maps carry over by reference from the source material.
+        const mat: THREE.MeshStandardMaterial = isGlow
+          ? srcMat.clone()
+          : new THREE.MeshPhysicalMaterial({
+              color: srcMat.color.clone(),
+              map: srcMat.map,
+              metalnessMap: srcMat.metalnessMap,
+              roughnessMap: srcMat.roughnessMap,
+              normalMap: srcMat.normalMap,
+              normalScale: srcMat.normalScale.clone(),
+              metalness: srcMat.metalness,
+              roughness: srcMat.roughness,
+              clearcoat: 0.55,
+              clearcoatRoughness: 0.32,
+            });
         mat.side = cull ? THREE.FrontSide : THREE.DoubleSide;
         if (isGlow) {
           mat.color.set(0xffffff);
@@ -338,7 +358,11 @@ export class ArmourRig {
     // pieces' own materials, so attach flashes keep working too.
     const buckets = new Map<string, { geos: THREE.BufferGeometry[]; mat: THREE.Material }>();
     for (const piece of this.pieces.values()) {
-      if (piece.name === "eyes") continue;
+      // Hands stay OUT of the merged mesh on purpose: as individual pieces
+      // their five finger sub-meshes can hinge per finger while armoured
+      // (the merged suit's single fingers bone curls the whole hand rigidly,
+      // so pointing/one-finger poses would never show).
+      if (piece.name === "eyes" || piece.name === "hand_L" || piece.name === "hand_R") continue;
       for (const m of piece.meshes) {
         const mat = m.material as THREE.Material;
         let b = buckets.get(mat.uuid);
@@ -385,6 +409,7 @@ export class ArmourRig {
     this.mergedVisible = on;
     if (on) {
       for (const piece of this.pieces.values()) {
+        if (piece.name === "hand_L" || piece.name === "hand_R") continue; // hands stay live for finger articulation
         for (const m of piece.meshes) m.visible = false;
       }
     } else {
@@ -637,12 +662,12 @@ export class ArmourRig {
    */
   updateFingerArticulation(t: BodyTracker, active: boolean) {
     const order = ["thumb", "index", "middle", "ring", "pinky"];
+    const MAX_ANGLE = [0.95, 1.5, 1.55, 1.5, 1.35];
     for (const side of SIDES) {
       const piece = this.pieces.get(`hand_${side}`);
       if (!piece || piece.fingerMeshes.size === 0) continue;
-      // One rigid piece while attached: fingers hold the rest pose instead
-      // of articulating (they articulate again once pieces fly loose).
-      if (this.mergedVisible) continue;
+      // Hands are excluded from the merged suit, so their pieces (and finger
+      // sub-meshes) stay live while armoured and mirror every finger.
       const ha = BONE_INDEX[`hand_${side}`];
       const handMatrix = this.bones[ha].matrixWorld;
       const h = t.hands[side];
@@ -656,9 +681,18 @@ export class ArmourRig {
           continue;
         }
         const curl = clamp(h.fingerCurl[fi] ?? 0, 0, 1);
-        const angle = Math.min(1, Math.max(0, (curl - 0.08) / 0.92)) * 1.4;
+        const angle = Math.min(1, Math.max(0, (curl - 0.08) / 0.92)) * MAX_ANGLE[fi];
         const hingeLive = this.tv.copy(hingeRest).applyMatrix4(handMatrix);
         this.mr.makeRotationAxis(this.curlAxis[side], angle);
+        if (fi === 0) {
+          // Thumb opposition: roll the thumb across the palm around the
+          // hand's finger-direction axis (hand matrix Y column), scaled by curl.
+          this.fY.set(handMatrix.elements[4], handMatrix.elements[5], handMatrix.elements[6]);
+          if (this.fY.lengthSq() > 1e-6) {
+            this.mr2.makeRotationAxis(this.fY.normalize(), angle * 0.55);
+            this.mr.premultiply(this.mr2);
+          }
+        }
         // M = T(hingeLive) * R * T(-hingeLive)
         this.mt1.makeTranslation(-hingeLive.x, -hingeLive.y, -hingeLive.z);
         this.mr.multiply(this.mt1);
@@ -755,12 +789,48 @@ export class ArmourRig {
     this.ms.makeScale(sx, sy, sz);
   }
 
+  /** Soft blob contact shadow projected under the feet; fades as the body rises. */
+  private updateShadow(t: BodyTracker) {
+    if (typeof document === "undefined") return; // headless tests: no canvas
+    if (!this.shadowMesh) {
+      const cv = document.createElement("canvas");
+      cv.width = cv.height = 128;
+      const ctx = cv.getContext("2d");
+      if (ctx) {
+        const g = ctx.createRadialGradient(64, 64, 4, 64, 64, 62);
+        g.addColorStop(0, "rgba(0,0,0,0.85)");
+        g.addColorStop(0.55, "rgba(0,0,0,0.45)");
+        g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, 128, 128);
+      }
+      const tex = new THREE.CanvasTexture(cv);
+      const geo = new THREE.PlaneGeometry(1, 1);
+      geo.rotateX(-Math.PI / 2);
+      this.shadowMat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0.3 });
+      this.shadowMesh = new THREE.Mesh(geo, this.shadowMat);
+      this.shadowMesh.renderOrder = 1;
+      this.shadowMesh.frustumCulled = false;
+      this.group.add(this.shadowMesh);
+    }
+    const J = t.joints;
+    const tl = J["toe_L"];
+    const tr = J["toe_R"];
+    const m = this.shadowMesh;
+    m.position.set((tl.x + tr.x) / 2, Math.min(tl.y, tr.y) + 0.02, (tl.z + tr.z) / 2);
+    const w = clamp(tl.distanceTo(tr) + 0.55, 0.5, 1.5);
+    m.scale.set(w, 1, w * 0.62);
+    const rise = J.hips.y - 1.0;
+    this.shadowMat!.opacity = clamp(0.34 - rise * 0.55, 0.04, 0.36);
+  }
+
   update(t: BodyTracker, dt: number) {
     const J = t.joints;
     const sb = t.bodyScale;
     const bulk = this.bulk;
     const B = BONE_INDEX;
     this.rigDt = Math.max(dt, 1e-3);
+    this.updateShadow(t);
     for (const side of SIDES) this.recoil[side].multiplyScalar(Math.exp(-dt * 8));
 
     // ---- torso ----
@@ -964,7 +1034,7 @@ export class ArmourRig {
     // In the attached one-piece state the merged mesh is the suit; piece
     // visibility requests from the assembly animation must not resurrect
     // the individual meshes underneath it.
-    if (this.mergedVisible && name !== "eyes") {
+    if (this.mergedVisible && name !== "eyes" && name !== "hand_L" && name !== "hand_R") {
       const piece0 = this.pieces.get(name);
       if (piece0) for (const m of piece0.meshes) m.visible = false;
       return;

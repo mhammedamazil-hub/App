@@ -2,7 +2,7 @@ import * as THREE from "three";
 import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { SuitController, type SuitState } from "@/animations/assembly";
 import { HelmetController } from "@/animations/helmet";
-import { QUALITY_PRESETS, type AppConfig, type QualityLevel } from "@/config/defaults";
+import { QUALITY_PRESETS, type AppConfig, type AssemblyMode, type QualityLevel } from "@/config/defaults";
 import { assetPath } from "@/config/paths";
 import { GestureEngine, type GestureStatus } from "@/gestures/gestures";
 import { ArmourRig } from "@/rendering/armourRig";
@@ -32,6 +32,8 @@ export interface EngineSettings {
   quality: QualityLevel;
   adaptive: boolean;
   hideBody: boolean;
+  /** normal = pieces fly in and attach; nanotech = suit flows from the reactor */
+  assemblyMode: AssemblyMode;
   landmarks: "auto" | "on" | "off";
   hands: boolean;
   /** alignment diagnostics: 3D pivots, helmet box, hand landmarks, transforms */
@@ -67,7 +69,7 @@ export interface EngineMetrics {
   gesture: GestureStatus;
   charge: { active: boolean; progress: number; side: Side | null };
   dualCharge: boolean;
-  hands: { L: boolean; R: boolean; fistL: boolean; fistR: boolean; openL: boolean; openR: boolean; pinchL: boolean; pinchR: boolean; pointingL: boolean; pointingR: boolean; pixelL: number; pixelR: number; roiL: boolean; roiR: boolean };
+  hands: { L: boolean; R: boolean; fistL: boolean; fistR: boolean; openL: boolean; openR: boolean; pinchL: boolean; pinchR: boolean; pointingL: boolean; pointingR: boolean; pixelL: number; pixelR: number; roiL: boolean; roiR: boolean; fingersL: boolean[]; fingersR: boolean[] };
   helmetOpen: boolean;
   helmetState: string;
   helmetProgress: number;
@@ -240,6 +242,7 @@ export class AREngine {
       quality: config.quality,
       adaptive: config.adaptiveQuality,
       hideBody: config.armour.hideBody,
+      assemblyMode: config.armour.assemblyMode,
       landmarks: "auto",
       hands: true,
       debug: false,
@@ -277,7 +280,7 @@ export class AREngine {
       gesture: { kind: "none", label: "", progress: 0, side: null },
       charge: { active: false, progress: 0, side: null },
       dualCharge: false,
-      hands: { L: false, R: false, fistL: false, fistR: false, openL: false, openR: false, pinchL: false, pinchR: false, pointingL: false, pointingR: false, pixelL: 0, pixelR: 0, roiL: false, roiR: false },
+      hands: { L: false, R: false, fistL: false, fistR: false, openL: false, openR: false, pinchL: false, pinchR: false, pointingL: false, pointingR: false, pixelL: 0, pixelR: 0, roiL: false, roiR: false, fingersL: [true, true, true, true, true], fingersR: [true, true, true, true, true] },
       helmetOpen: false,
       helmetState: "HELMET_CLOSED",
       helmetProgress: 0,
@@ -295,7 +298,8 @@ export class AREngine {
 
     this.suit.onAttach = (piece, pos) => {
       const keyPiece = piece === "faceplate" || piece === "arc_reactor" || piece === "chest";
-      this.fx.burst(pos, piece === "faceplate" ? 34 : keyPiece ? 22 : 12, true);
+      const nano = this.suit.mode === "nanotech";
+      this.fx.burst(pos, (piece === "faceplate" ? 34 : keyPiece ? 22 : 12) * (nano ? 0.45 : 1), !nano);
       if (piece === "faceplate") this.fx.flash = Math.max(this.fx.flash, 0.28);
       if (piece === "arc_reactor") {
         // Classic boot beat: the reactor ignites before the rest of the shell.
@@ -306,6 +310,20 @@ export class AREngine {
       if (piece === "chest") this.fx.flash = Math.max(this.fx.flash, 0.16);
     };
     this.suit.onRelease = (_piece, pos) => this.fx.burst(pos, 6, false);
+    // Normal mode: thruster ignition burst where each piece launches from.
+    this.suit.onLaunch = (piece, pos) => {
+      this.fx.burst(pos, piece === "helmet" || piece === "faceplate" ? 16 : 10, true);
+    };
+    // Nanotech: a stream of liquid particles pours from the chest reactor out
+    // to each forming shell piece; the ignition pieces flare the reactor.
+    this.suit.onNanoFlow = (piece, from, to, dur) => {
+      this.fx.nanoFlow(from, to, dur, 30);
+      if (piece === "arc_reactor" || piece === "chest") {
+        this.fx.burst(from, 18, false);
+        this.fx.flash = Math.max(this.fx.flash, 0.32);
+        this.rig.reactorLevel = 1.7;
+      }
+    };
     canvas.addEventListener("webglcontextlost", this.onContextLost, false);
   }
 
@@ -439,6 +457,7 @@ export class AREngine {
       this.vision.setHandRoiResolution(this.handRoiRes);
       this.resize(this.cssW, this.cssH);
     }
+    this.suit.mode = next.assemblyMode;
     if (next.hideBody !== this.vision.segmentation) {
       try {
         await this.vision.setSegmentation(next.hideBody);
@@ -715,6 +734,8 @@ export class AREngine {
       pixelR: tracker.hands.R.pixelSize,
       roiL: tracker.hands.L.source === "roi",
       roiR: tracker.hands.R.source === "roi",
+      fingersL: [...tracker.hands.L.fingerExtended],
+      fingersR: [...tracker.hands.R.fingerExtended],
     };
     m.helmetOpen = this.helmet.open;
     m.helmetState = this.helmet.state;

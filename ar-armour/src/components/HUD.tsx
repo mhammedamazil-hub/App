@@ -60,6 +60,16 @@ function Ring({ progress, size = 92, color = "#7fe3ff", children }: { progress: 
   );
 }
 
+function FingerDots({ flags, on }: { flags: boolean[]; on: boolean }) {
+  return (
+    <span className="flex gap-0.5" title="thumb · index · middle · ring · pinky">
+      {flags.map((f, i) => (
+        <span key={i} className={`inline-block h-1.5 w-1.5 rounded-full ${on && f ? "bg-cyan-300" : "bg-white/20"}`} />
+      ))}
+    </span>
+  );
+}
+
 function Dot({ on, warn }: { on: boolean; warn?: boolean }) {
   return (
     <span
@@ -129,6 +139,11 @@ export default function HUD(p: Props) {
                   <Dot on={m.hands.R} warn={m.hands.fistR} />R{m.hands.pinchR ? "🤏" : m.hands.pointingR ? "👉" : m.hands.fistR ? "✊" : m.hands.openR ? "✋" : ""}
                 </span>
               </span>
+              <span className="hud-label">FINGERS</span>
+              <span className="flex items-center justify-end gap-2">
+                <FingerDots flags={m.hands.fingersL} on={m.hands.L} />
+                <FingerDots flags={m.hands.fingersR} on={m.hands.R} />
+              </span>
               <span className="hud-label">HAND PX</span>
               <span className="text-right">
                 {Math.round(m.hands.pixelL)}/{Math.round(m.hands.pixelR)}
@@ -140,7 +155,7 @@ export default function HUD(p: Props) {
           {/* top-center: armour state */}
           <div className="absolute left-1/2 top-3 -translate-x-1/2 text-center">
             <div className={`hud-title text-sm sm:text-base ${suitColor}`}>
-              {m.suit === "ASSEMBLING" ? "MARK III · BOOT SEQUENCE" : SUIT_COPY[m.suit]}
+              {m.suit === "ASSEMBLING" ? (s.assemblyMode === "nanotech" ? "NANOTECH · DEPLOYING" : "MARK III · BOOT SEQUENCE") : SUIT_COPY[m.suit]}
             </div>
             {m.suit === "ARMOURED" && (
               <div className={`mt-1 text-[10px] ${m.helmetOpen ? "text-amber-200" : "text-cyan-200/70"}`}>
@@ -235,6 +250,15 @@ export default function HUD(p: Props) {
           <button onClick={() => setPanel((v) => !v)} className="hud-btn">
             ⚙ SETTINGS
           </button>
+          {running && (
+            <button
+              onClick={p.onToggleSuit}
+              disabled={m?.suit === "ASSEMBLING" || m?.suit === "DETACHING"}
+              className="hud-btn disabled:opacity-40"
+            >
+              {m?.suit === "ARMOURED" ? "⬇ REMOVE ARMOUR" : "⬆ SUIT UP"}
+            </button>
+          )}
         </div>
       )}
 
@@ -255,6 +279,20 @@ export default function HUD(p: Props) {
           </div>
           <Toggle label="ADAPTIVE QUALITY" value={s.adaptive} onChange={(v) => set({ adaptive: v })} />
           <Toggle label="ERASE ME — DIGITAL DOUBLE" value={s.hideBody} onChange={(v) => set({ hideBody: v })} />
+          <div className="mt-1 flex items-center justify-between px-2">
+            <span className="hud-label">SUIT-UP MODE</span>
+            <div className="flex gap-1">
+              {([["normal", "NORMAL"], ["nanotech", "NANOTECH"]] as const).map(([v, label]) => (
+                <button
+                  key={v}
+                  onClick={() => set({ assemblyMode: v })}
+                  className={`rounded px-2 py-0.5 ${s.assemblyMode === v ? "bg-cyan-400/80 text-black" : "bg-white/10"}`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
           <Toggle label="HAND TRACKING" value={s.hands} onChange={(v) => set({ hands: v })} />
           <Toggle label="ALIGNMENT DEBUG (3D)" value={s.debug} onChange={(v) => set({ debug: v })} />
           <div className="mt-2 flex items-center justify-between px-2">
@@ -325,6 +363,8 @@ export default function HUD(p: Props) {
               <li>• ✋ Armoured: hold an open palm for 5 s → repulsor fires wherever that palm points (either/both hands).</li>
               <li>• 🤏 Armoured: pinch thumb + index finger for a moment → open/close the helmet and reveal your face.</li>
               <li>• ⚙️ Settings → “ERASE ME — DIGITAL DOUBLE”: computer vision removes your real body live; only the 3D suit remains, copying your pose. Turn it off any time to see yourself again.</li>
+              <li>• ⚙️ Settings → SUIT-UP MODE → NANOTECH: armour pours from your chest reactor and flows over your body (Mark 50). NORMAL sends the pieces flying in to attach (Mark 42).</li>
+              <li>• 🖐 Every finger is tracked: point, count, pinch or grip — the gauntlets copy each finger you raise or fold (see FINGERS dots in BODY TRACK).</li>
               <li>• Needs HTTPS (this preview link) or http://localhost on the device itself.</li>
             </ul>
             <p className="mt-6 text-[10px] text-white/35">
