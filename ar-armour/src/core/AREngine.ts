@@ -742,7 +742,9 @@ export class AREngine {
     dg.videoH = tracker.videoH;
     dg.helmetAnchor = [this.rig.headAnchorRest.x, this.rig.headAnchorRest.y, this.rig.headAnchorRest.z];
     m.maskActive = this.bg.maskStrength > 0.05 && this.bg.hasMask;
-    m.segmentation = this.vision.segmentation;
+    // "segmentation" metric = erase mask actually available right now
+    // (segmenter loaded), not merely requested — drives the HUD warning.
+    m.segmentation = this.vision.segmentation && this.vision.segmenterReady;
 
     if (this.settings.adaptive && now - this.perfCheckAt > 2000) {
       this.perfCheckAt = now;

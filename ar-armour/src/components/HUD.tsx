@@ -153,6 +153,9 @@ export default function HUD(p: Props) {
               </div>
             )}
             {m.maskActive && <div className="mt-1 text-[10px] text-cyan-200/70">BODY OCCLUSION ACTIVE</div>}
+            {s.hideBody && !m.segmentation && (
+              <div className="mt-1 text-[10px] text-amber-300/90">ERASE MASK UNAVAILABLE — CHECK CONNECTION</div>
+            )}
           </div>
 
           {/* top-right: performance */}

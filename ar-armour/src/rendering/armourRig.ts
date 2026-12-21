@@ -329,21 +329,44 @@ export class ArmourRig {
   private buildMergedMesh() {
     if (this.mergedBuilt) return;
     this.mergedBuilt = true;
-    const geos: THREE.BufferGeometry[] = [];
+    // Merge per-material buckets so the attached suit keeps every piece's
+    // own colour/texture (the first attempt used one cloned metal for the
+    // whole body: the suit turned uniform chrome-silver after assembly).
+    // Buckets are then merged with groups; the material array reuses the
+    // pieces' own materials, so attach flashes keep working too.
+    const buckets = new Map<string, { geos: THREE.BufferGeometry[]; mat: THREE.Material }>();
     for (const piece of this.pieces.values()) {
       if (piece.name === "eyes") continue;
-      for (const m of piece.meshes) geos.push(m.geometry);
+      for (const m of piece.meshes) {
+        const mat = m.material as THREE.Material;
+        let b = buckets.get(mat.uuid);
+        if (!b) { b = { geos: [], mat }; buckets.set(mat.uuid, b); }
+        b.geos.push(m.geometry);
+      }
     }
-    if (geos.length === 0) return;
-    const srcMetal = [...this.pieces.values()].find((pc) => pc.name !== "eyes")?.metals[0];
-    const mergedMat = srcMetal ? srcMetal.clone() : new THREE.MeshStandardMaterial({ color: 0xb8bcc4, metalness: 0.9, roughness: 0.35 });
+    if (buckets.size === 0) return;
+    const parts: THREE.BufferGeometry[] = [];
+    const mats: THREE.Material[] = [];
+    for (const b of buckets.values()) {
+      parts.push(BufferGeometryUtils.mergeGeometries(b.geos) ?? b.geos[0]);
+      mats.push(b.mat);
+    }
+    let mergedGeo: THREE.BufferGeometry;
+    let mergedMats: THREE.Material | THREE.Material[];
+    if (parts.length === 1) {
+      mergedGeo = parts[0];
+      mergedMats = mats[0];
+    } else {
+      const g = BufferGeometryUtils.mergeGeometries(parts, true);
+      if (g) { mergedGeo = g; mergedMats = mats; }
+      else { mergedGeo = parts[0]; mergedMats = mats[0]; }
+    }
     // MUST be a SkinnedMesh bound to the skeleton exactly like the pieces:
     // a plain Mesh ignores skinIndex/skinWeight, so the merged suit never
     // deforms and effectively vanishes once the bones leave bind pose
     // (confirmed in the latest recording: suit gone the moment assembly
     // completed and the merged mesh took over).
-    const mergedGeo = BufferGeometryUtils.mergeGeometries(geos) ?? geos[0];
-    const mesh = new THREE.SkinnedMesh(mergedGeo, mergedMat);
+    const mesh = new THREE.SkinnedMesh(mergedGeo, mergedMats);
     mesh.name = "merged_suit";
     mesh.bindMode = THREE.DetachedBindMode;
     mesh.bind(this.skeleton, new THREE.Matrix4());
