@@ -2,6 +2,7 @@ import { assetPath } from "@/config/paths";
 import type {
   HandLandmarker,
   HandLandmarkerResult,
+  ImageSegmenter,
   MPMask,
   PoseLandmarker,
   PoseLandmarkerResult,
@@ -19,6 +20,13 @@ export const POSE_MODEL_REMOTE_URL =
   "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task";
 export const HAND_MODEL_REMOTE_URL =
   "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
+/** Dedicated person-segmentation model for the erase-me compositor. The lite
+ * pose landmarker has NO segmentation head (its segmentationMasks are always
+ * empty), so erase mode needs this separate selfie segmenter. It only runs
+ * while erase mode is on; failure to load is non-fatal (body stays visible). */
+export const SEGMENTER_MODEL_URL = assetPath("/models/segment/selfie_segmentation.tflite");
+export const SEGMENTER_MODEL_REMOTE_URL =
+  "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmentation/float16/1/selfie_segmentation.tflite";
 
 export interface MaskFrame {
   data: Uint8Array;
@@ -149,6 +157,12 @@ export class VisionPipeline {
   private maskData: Uint8Array | null = null;
   private maskVersion = 0;
   private maskFrame: MaskFrame | null = null;
+  private visionMod: typeof import("@mediapipe/tasks-vision") | null = null;
+  private fileset: Awaited<ReturnType<typeof import("@mediapipe/tasks-vision").FilesetResolver.forVisionTasks>> | null = null;
+  private segmenter: ImageSegmenter | null = null;
+  private segFailed = false;
+  private segModelUrl: string | null = null;
+  private segTs = 0;
   private roiCanvas: HTMLCanvasElement | null = null;
   private roiCtx: CanvasRenderingContext2D | null = null;
   private workRegions: HandSearchRegion[] = [
@@ -168,6 +182,9 @@ export class VisionPipeline {
     const wasmBase = (await assetExists(`${WASM_BASE}/vision_wasm_internal.wasm`)) ? WASM_BASE : WASM_CDN_BASE;
     const poseModelUrl = (await assetExists(POSE_MODEL_URL)) ? POSE_MODEL_URL : POSE_MODEL_REMOTE_URL;
     const handModelUrl = (await assetExists(HAND_MODEL_URL)) ? HAND_MODEL_URL : HAND_MODEL_REMOTE_URL;
+    this.visionMod = await import("@mediapipe/tasks-vision").catch(() => null);
+    const segModelUrl = (await assetExists(SEGMENTER_MODEL_URL)) ? SEGMENTER_MODEL_URL : SEGMENTER_MODEL_REMOTE_URL;
+    this.segModelUrl = segModelUrl;
 
     let vision: typeof import("@mediapipe/tasks-vision");
     try {
@@ -183,6 +200,7 @@ export class VisionPipeline {
     } catch (e) {
       throw new VisionError(`MediaPipe runtime failed to start: ${errText(e)}`);
     }
+    this.fileset = fileset;
 
     this.segmentation = segmentation;
     const create = async (delegate: "GPU" | "CPU") => {
@@ -194,7 +212,9 @@ export class VisionPipeline {
         minPoseDetectionConfidence: th.poseDetectionConfidence,
         minPosePresenceConfidence: th.poseDetectionConfidence,
         minTrackingConfidence: th.poseTrackingConfidence,
-        outputSegmentationMasks: segmentation,
+        // Lite pose model has no segmentation head; masks come from the
+        // dedicated selfie segmenter below (see ensureSegmenter).
+        outputSegmentationMasks: false,
       });
       onStatus(`Loading hand landmarker (${delegate})…`);
       let hands: HandLandmarker;
@@ -230,13 +250,47 @@ export class VisionPipeline {
         throw new VisionError(`Tracking models failed to load: ${errText(cpuErr)}`);
       }
     }
+    if (segmentation) {
+      // Non-fatal: erase mode without a working segmenter just shows the body.
+      await this.ensureSegmenter().catch((e) => console.warn("[vision] segmenter unavailable", e));
+    }
+  }
+
+  /** Lazily create the selfie segmenter (GPU, then CPU). Latched on failure. */
+  private async ensureSegmenter() {
+    if (this.segmenter || this.segFailed || !this.visionMod || !this.fileset || !this.segModelUrl) return;
+    const vision = this.visionMod;
+    const fileset = this.fileset;
+    const modelAssetPath = this.segModelUrl;
+    const create = (delegate: "GPU" | "CPU") =>
+      vision.ImageSegmenter.createFromOptions(fileset, {
+        baseOptions: { modelAssetPath, delegate },
+        runningMode: "VIDEO",
+        outputConfidenceMasks: true,
+        outputCategoryMask: false,
+      });
+    try {
+      this.segmenter = await create(this.delegate);
+    } catch (gpuErr) {
+      console.warn("[vision] segmenter GPU failed, trying CPU", gpuErr);
+      try {
+        this.segmenter = await create("CPU");
+      } catch (cpuErr) {
+        this.segFailed = true;
+        throw cpuErr;
+      }
+    }
   }
 
   async setSegmentation(on: boolean) {
     if (!this.pose || on === this.segmentation) return;
-    await this.pose.setOptions({ outputSegmentationMasks: on });
     this.segmentation = on;
     this.maskFrame = null;
+    if (on) {
+      // Non-fatal: if the segmenter cannot load, erase mode simply has no
+      // mask and the real body remains visible (toggle still respected).
+      await this.ensureSegmenter().catch((e) => console.warn("[vision] segmenter unavailable", e));
+    }
   }
 
   setHandRoiResolution(size: number) {
@@ -278,8 +332,18 @@ export class VisionPipeline {
         pf.world[o + 2] = b.z;
         pf.world[o + 3] = b.visibility ?? 0;
       }
-      const mask = res.segmentationMasks?.[0];
-      if (mask && this.segmentation) this.copyMask(mask);
+      // Person mask for erase mode, from the dedicated selfie segmenter on
+      // this same video frame (lite pose masks are always empty).
+      if (this.segmentation && this.segmenter) {
+        try {
+          this.segTs = Math.max(this.segTs + 1, this.poseTs);
+          const sres = this.segmenter.segmentForVideo(video, this.segTs);
+          const m = sres.confidenceMasks?.[0];
+          if (m) this.copyMask(m as unknown as MPMask);
+        } catch {
+          /* keep previous mask */
+        }
+      }
     });
     pf.time = t0;
     this.lastPoseMs = performance.now() - t0;
@@ -486,11 +550,13 @@ export class VisionPipeline {
     try {
       this.pose?.close();
       this.hands?.close();
+      this.segmenter?.close();
     } catch {
       /* ignore */
     }
     this.pose = null;
     this.hands = null;
+    this.segmenter = null;
     this.roiCanvas = null;
     this.roiCtx = null;
   }

@@ -137,7 +137,7 @@ export class ArmourRig {
    * rigid piece with the leg/arm/helmet bones; the individual pieces are
    * only shown during ASSEMBLING/DETACHING flights. Eye/cone/reactor/
    * palm effects live outside this mesh and are toggled separately. */
-  private merged: THREE.Mesh | null = null;
+  private merged: THREE.SkinnedMesh | null = null;
   private mergedBuilt = false;
   private mergedVisible = false;
 
@@ -337,14 +337,19 @@ export class ArmourRig {
     if (geos.length === 0) return;
     const srcMetal = [...this.pieces.values()].find((pc) => pc.name !== "eyes")?.metals[0];
     const mergedMat = srcMetal ? srcMetal.clone() : new THREE.MeshStandardMaterial({ color: 0xb8bcc4, metalness: 0.9, roughness: 0.35 });
-    let mesh: THREE.Mesh;
-    if (typeof BufferGeometryUtils === "undefined") {
-      mesh = new THREE.Mesh(geos[0], mergedMat);
-    } else {
-      mesh = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(geos) ?? geos[0], mergedMat);
-    }
+    // MUST be a SkinnedMesh bound to the skeleton exactly like the pieces:
+    // a plain Mesh ignores skinIndex/skinWeight, so the merged suit never
+    // deforms and effectively vanishes once the bones leave bind pose
+    // (confirmed in the latest recording: suit gone the moment assembly
+    // completed and the merged mesh took over).
+    const mergedGeo = BufferGeometryUtils.mergeGeometries(geos) ?? geos[0];
+    const mesh = new THREE.SkinnedMesh(mergedGeo, mergedMat);
+    mesh.name = "merged_suit";
+    mesh.bindMode = THREE.DetachedBindMode;
+    mesh.bind(this.skeleton, new THREE.Matrix4());
     mesh.frustumCulled = false;
     mesh.visible = false;
+    mesh.matrixAutoUpdate = false;
     this.group.add(mesh);
     this.merged = mesh;
   }
