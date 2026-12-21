@@ -22,7 +22,9 @@ const check = (name, ok, detail = "") => {
   ok ? pass++ : fail++;
 };
 
-const mod = await factory();
+// scriptDirectory is empty under Node/modularize, so point the loader at the
+// module dir explicitly (browser builds resolve siblings automatically).
+const mod = await factory({ locateFile: (f, sd) => path.join(dir, path.basename(f)) });
 check("module instantiates", !!mod);
 check("version string", /^cpp-armour/.test(mod.version()), mod.version());
 const names = vals(mod.jointNames());
