@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
-const dir = process.argv[2] || path.join(path.dirname(fileURLToPath(import.meta.url)), "../wasm-out");
+const dir = path.resolve(process.argv[2] || path.join(path.dirname(fileURLToPath(import.meta.url)), "../wasm-out"));
 const factory = require(path.join(dir, "cpp-armour.js"));
 
 // Embind vectors expose size()/get(), not .length/indexing - normalise first.
