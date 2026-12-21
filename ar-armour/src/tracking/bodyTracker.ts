@@ -231,6 +231,13 @@ export class BodyTracker {
   readonly target = makeJointMap();
   /** smoothed per render frame (what the armour uses) */
   readonly joints = makeJointMap();
+  /** per-joint velocity of the filtered targets (m/s); drives render-time prediction in step() */
+  readonly vel = makeJointMap();
+  private lastTgt = makeJointMap();
+  private pv = new THREE.Vector3();
+  private pp = new THREE.Vector3();
+  /** limb visibility hysteresis latch — stops show/hide flicker hovering at the threshold */
+  private limbShown: Partial<Record<Joint, boolean>> = {};
   readonly vis = Object.fromEntries(JOINTS.map((j) => [j, 0])) as Record<Joint, number>;
   /** L/R-corrected landmarks (image + world) */
   readonly img = new Float32Array(33 * 4);
@@ -544,7 +551,13 @@ export class BodyTracker {
     for (const [j, p] of CHAINS) {
       const vis = Id[LM[j] * 4 + 3];
       this.vis[j] = vis;
-      if (vis >= this.minVis) {
+      // Hysteresis: a limb must clear minVis+margin to appear but only fall
+      // below minVis-margin to disappear — hovering at the threshold no
+      // longer strobes the limb between tracked pose and rest-relax pose.
+      const shownNow = this.limbShown[j] ?? false;
+      const showNow = shownNow ? vis >= this.minVis - 0.06 : vis >= this.minVis + 0.07;
+      this.limbShown[j] = showNow;
+      if (showNow) {
         (this.local[j] ??= new THREE.Vector3()).subVectors(r[j], r[p]).applyQuaternion(this.qTi);
         this.hiddenMs[j] = 0;
       } else {
@@ -1113,23 +1126,52 @@ export class BodyTracker {
 
   /** per render frame: loss handling + smoothing toward the latest filtered targets */
   step(dt: number) {
+    const d = Math.max(dt, 1e-3);
     if (!this.tracking && this.everSeen) {
       this.lostMs += dt * 1000;
-      this.confidence = Math.max(0, 1 - this.lostMs / this.holdMs);
+      // Confidence hysteresis: a brief miss (a few dropped pose frames while
+      // segmentation/hands contend for CPU) must not crash the integrity
+      // readout — decay slowly and hold a floor while the track stays valid.
+      const decay = Math.max(0.35, 1 - this.lostMs / (this.holdMs * 1.8));
+      this.confidence = Math.min(this.confidence, decay);
       if (this.lostMs > this.holdMs) this.valid = false;
     } else if (this.tracking) {
-      this.confidence = Math.min(1, this.confidence + dt * 4);
+      // Two-rate attack: first lock ramps quickly to a credible level, then
+      // integrity eases to full over ~1 s of steady tracking instead of
+      // snapping to 100% on the first good frame after a reacquire. Brief
+      // misses never drop below the 0.35 floor while valid, so the readout
+      // no longer saw-tooths between ~95% and ~45%.
+      const attack = this.confidence < 0.35 ? 4.0 : 1.15;
+      this.confidence = Math.min(1, this.confidence + dt * attack);
     }
     if (!this.valid) return;
-    // Per-joint adaptive smoothing: a joint that is genuinely moving fast must
-    // not lag (that is what made the helmet trail a walking person), while a
-    // near-stationary joint stays heavily smoothed to kill jitter.
+    // Per-joint adaptive smoothing with velocity prediction. Filtered targets
+    // only change at inference rate (10-18 Hz) while rendering runs faster,
+    // so the armour otherwise trails the body by up to a frame of pipeline
+    // latency (~100 ms pose + smoothing). Extrapolate each joint along its
+    // own target velocity by a short lead; the lead fades on its own when
+    // the motion stops, so a still pose is unaffected. A joint genuinely
+    // moving fast still gets the fast rate; a near-stationary one is damped.
     for (const j of JOINTS) {
       const tgt = this.target[j];
       const cur = this.joints[j];
-      const gap = cur.distanceTo(tgt);
-      const rate = this.snapRender ? 60 : gap > 0.09 ? 34 : gap > 0.03 ? 26 : 20;
-      cur.lerp(tgt, 1 - Math.exp(-dt * rate));
+      const vel = this.vel[j];
+      const prev = this.lastTgt[j];
+      if (this.snapRender) {
+        cur.copy(tgt);
+        vel.set(0, 0, 0);
+      } else {
+        this.pv.subVectors(tgt, prev).divideScalar(d);
+        if (this.pv.lengthSq() > 20.25) this.pv.setLength(4.5);
+        vel.lerp(this.pv, 1 - Math.exp(-d * 9));
+        this.pp.copy(tgt).addScaledVector(vel, 0.06);
+        const predOff = this.pp.distanceTo(tgt);
+        if (predOff > 0.14) this.pp.copy(tgt).addScaledVector(vel, 0.14 / predOff);
+        const gap = cur.distanceTo(this.pp);
+        const rate = gap > 0.09 ? 34 : gap > 0.03 ? 26 : 20;
+        cur.lerp(this.pp, 1 - Math.exp(-d * rate));
+      }
+      prev.copy(tgt);
     }
     this.headQ.slerp(this.headTarget, this.snapRender ? 1 : 1 - Math.exp(-dt * 14));
     this.snapRender = false;
