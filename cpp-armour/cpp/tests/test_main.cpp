@@ -25,7 +25,7 @@ static std::array<float, 63> synthHand(float curlAmt) {
   const float mcps[5][2] = {{0.035f, 0.03f}, {0.03f, 0.085f}, {0.01f, 0.095f}, {-0.01f, 0.09f}, {-0.03f, 0.08f}};
   const int base[5] = {1, 5, 9, 13, 17};
   // segment directions rotate from +Y toward +Z as curlAmt grows
-  const float a1 = curlAmt * 1.2f, a2 = curlAmt * 2.2f, a3 = curlAmt * 3.0f;
+  const float a1 = curlAmt * 1.7f, a2 = curlAmt * 3.3f, a3 = curlAmt * 4.5f;
   auto seg = [&](float ang, float len) { return Vec3{0, std::cos(ang) * len, std::sin(ang) * len}; };
   for (int f = 0; f < 5; f++) {
     const int b = base[f];
@@ -61,17 +61,17 @@ static std::vector<float> synthRest() {
   return rest;
 }
 
-// Synthetic frontal pose in RAW camera coords (person's left at large u).
-// yawShift moves nose/eyes to simulate a head turn.
-static void synthPose(float yawShift, std::vector<float>& norm, std::vector<float>& vis) {
+// Synthetic pose in RAW camera coords (person's left at large u). Face
+// points are authored in metric lift space and projected through the same
+// per-point depth the tracker uses (d = depth + worldZ, depth = 1.2773m
+// from the shoulder span below), so lift() recovers them exactly: frontal
+// gives ~0 head angles; yawDeg rotates the whole head frame (ears too).
+static void synthPoseFull(float yawDeg, std::vector<float>& norm, std::vector<float>& vis,
+                          std::vector<float>& world) {
   norm.assign(33 * 3, 0.5f);
   vis.assign(33, 1.0f);
+  world.assign(33 * 3, 0.0f);
   auto set = [&](int i, float x, float y) { norm[i * 3] = x; norm[i * 3 + 1] = y; norm[i * 3 + 2] = 0; };
-  set(0, 0.5f + yawShift, 0.27f);                       // nose
-  set(2, 0.52f + yawShift * 0.7f, 0.235f);              // left eye
-  set(5, 0.48f + yawShift * 0.7f, 0.235f);              // right eye
-  set(7, 0.535f, 0.225f);                               // left ear
-  set(8, 0.465f, 0.225f);                               // right ear
   set(11, 0.58f, 0.35f); set(12, 0.42f, 0.35f);         // shoulders
   set(13, 0.62f, 0.52f); set(14, 0.38f, 0.52f);         // elbows
   set(15, 0.64f, 0.68f); set(16, 0.36f, 0.68f);         // wrists
@@ -82,6 +82,29 @@ static void synthPose(float yawShift, std::vector<float>& norm, std::vector<floa
   set(29, 0.43f, 0.97f); set(30, 0.57f, 0.97f);         // ankles
   set(31, 0.43f, 0.97f); set(32, 0.57f, 0.97f);         // heels
   for (int i = 21; i <= 24; i++) set(i, 0.5f, 0.6f);
+  const float focal = 622.8f, depth = 1.2773f, Yc = 0.38f;
+  const float th = yawDeg * 3.14159265f / 180.0f, cs = std::cos(th), sn = std::sin(th);
+  auto face = [&](int i, float dx, float dy, float wz) {
+    const float xr = dx * cs - wz * sn;
+    const float wr = dx * sn + wz * cs;
+    const float d = depth + wr;
+    norm[i * 3] = 0.5f + xr * focal / (1280.0f * d);
+    norm[i * 3 + 1] = 0.5f - (Yc + dy) * focal / (720.0f * d);
+    norm[i * 3 + 2] = 0;
+    world[i * 3] = xr; world[i * 3 + 1] = dy; world[i * 3 + 2] = wr;
+  };
+  face(2, 0.032f, 0.0f, -0.030f);    // left eye
+  face(5, -0.032f, 0.0f, -0.030f);   // right eye
+  face(7, 0.042f, 0.0f, 0.0f);       // left ear
+  face(8, -0.042f, 0.0f, 0.0f);      // right ear
+  face(0, 0.0f, -0.016f, -0.048f);   // nose
+  for (int i = 0; i < 33; i++) {
+    if (i != 0 && i != 2 && i != 5 && i != 7 && i != 8) {
+      world[i * 3] = norm[i * 3];
+      world[i * 3 + 1] = norm[i * 3 + 1];
+      world[i * 3 + 2] = 0.0f;
+    }
+  }
 }
 
 int main() {
@@ -126,9 +149,10 @@ int main() {
   {
     PoseTracker tracker(synthRest(), 1280, 720, 1.047f);
     std::vector<float> norm, vis;
-    synthPose(0.0f, norm, vis);
+    std::vector<float> world;
+    synthPoseFull(0.0f, norm, vis, world);
     PoseFrame fr;
-    for (int i = 0; i < 30; i++) fr = tracker.update(norm, vis, {}, 1.0f / 60);
+    for (int i = 0; i < 30; i++) fr = tracker.update(norm, vis, world, 1.0f / 60);
     bool finite = fr.valid;
     for (float v : fr.joints) finite = finite && finiteF(v);
     check("pose tracker frontal: valid + finite joints", finite);
@@ -140,8 +164,8 @@ int main() {
           "shoulderW=" + std::to_string(fr.lengths.empty() ? -1 : fr.lengths[0]));
     check("pose tracker: depth in range", fr.depth > 0.6f && fr.depth < 6.0f, std::to_string(fr.depth));
     // Head turned pose (nose/eyes shifted) -> yaw responds.
-    synthPose(0.07f, norm, vis);
-    for (int i = 0; i < 30; i++) fr = tracker.update(norm, vis, {}, 1.0f / 60);
+    synthPoseFull(35.0f, norm, vis, world);
+    for (int i = 0; i < 30; i++) fr = tracker.update(norm, vis, world, 1.0f / 60);
     check("pose tracker: head yaw responds to turned face", std::fabs(fr.headYawDeg) > 10,
           "yaw=" + std::to_string(fr.headYawDeg));
     // Empty input must not crash.

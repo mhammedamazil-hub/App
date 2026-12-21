@@ -100,10 +100,10 @@ class OneEuro3 {
     fy_.reset();
     fz_.reset();
   }
-  void setTuning(float minCutoff, float beta) {
-    fx_.minCutoff = minCutoff; fx_.beta = beta;
-    fy_.minCutoff = minCutoff; fy_.beta = beta;
-    fz_.minCutoff = minCutoff; fz_.beta = beta;
+  void setTuning(float minCutoff, float beta, float dCutoff = 1.0f) {
+    fx_.minCutoff = minCutoff; fx_.beta = beta; fx_.dCutoff = dCutoff;
+    fy_.minCutoff = minCutoff; fy_.beta = beta; fy_.dCutoff = dCutoff;
+    fz_.minCutoff = minCutoff; fz_.beta = beta; fz_.dCutoff = dCutoff;
   }
   Vec3 filter(const Vec3& v, float dt) {
     return {fx_.filter(v.x, dt), fy_.filter(v.y, dt), fz_.filter(v.z, dt)};

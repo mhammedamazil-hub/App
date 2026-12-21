@@ -64,7 +64,6 @@ Quat qFromEulerYXZ(float x, float y, float z) {
 // Extract YXZ euler (x=pitch, y=yaw, z=roll) from a quaternion.
 void qToEulerYXZ(const Quat& qIn, float& ex, float& ey, float& ez) {
   const Quat q = qNorm(qIn);
-  const float m00 = 1 - 2 * (q.y * q.y + q.z * q.z);
   const float m02 = 2 * (q.x * q.z + q.y * q.w);
   const float m10 = 2 * (q.x * q.y + q.z * q.w);
   const float m11 = 1 - 2 * (q.x * q.x + q.z * q.z);
@@ -305,8 +304,9 @@ PoseFrame PoseTracker::update(const std::vector<float>& normLm, const std::vecto
   // Head orientation from face landmarks (port of TS head frame block).
   float yawDeg = 0, pitchDeg = 0, rollDeg = 0;
   Quat headTarget = qT;
+  const float eyeVis = std::min(lmV(kEyeL), lmV(kEyeR));
   bool usedFace = false;
-  if (earVis > 0.2f) {
+  if (earVis > 0.4f && eyeVis > 0.4f) {  // TS gate: ears + eyes both visible
     const Vec3 eL = rawPt[kEarL], eR = rawPt[kEarR];
     const Vec3 eyeMid = (rawPt[kEyeL] + rawPt[kEyeR]) * 0.5f;
     const Vec3 hx = normalizeOr(eL - eR, vx);
@@ -316,7 +316,7 @@ PoseFrame PoseTracker::update(const std::vector<float>& normLm, const std::vecto
       hz = normalizeOr(hz, vz);
       const Vec3 hy = cross(hz, hx);
       const Quat qH = qFromBasis(hx, hy, hz);
-      Quat rel = qMul(qH, qTi);
+      Quat rel = qMul(qTi, qH);  // TS: q2.premultiply(qTi) -> qTi * qH
       float ex, ey, ez2;
       qToEulerYXZ(rel, ex, ey, ez2);
       ex = clampf(ex, -kHeadPitchLimit, kHeadPitchLimit);
@@ -332,7 +332,7 @@ PoseFrame PoseTracker::update(const std::vector<float>& normLm, const std::vecto
   }
   if (!usedFace) {
     float ex, ey, ez2;
-    qToEulerYXZ(qMul(headTarget, qTi), ex, ey, ez2);
+    qToEulerYXZ(qMul(qTi, headTarget), ex, ey, ez2);
     pitchDeg = ex * 180.0f / kPi;
     yawDeg = ey * 180.0f / kPi;
     rollDeg = ez2 * 180.0f / kPi;
@@ -366,7 +366,7 @@ PoseFrame PoseTracker::update(const std::vector<float>& normLm, const std::vecto
   const float thigh = length(sj("hip_L") - sj("knee_L"));
   const float shin = length(sj("knee_L") - sj("ankle_L"));
   if (shoulderW > 0.05f) {
-    const target = clampf(shoulderW / restShoulderW_, 0.5f, 1.8f);
+    const float target = clampf(shoulderW / restShoulderW_, 0.5f, 1.8f);
     bodyScale_ += (target - bodyScale_) * (1.0f - std::exp(-dt * 3.0f));
   }
 

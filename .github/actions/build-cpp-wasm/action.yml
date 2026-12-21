@@ -25,4 +25,11 @@ runs:
         key: opencv-4.10.0-em4.0.10-${{ hashFiles('cpp-armour/scripts/build-wasm.sh') }}
     - name: Build cpp-armour module
       shell: bash
-      run: bash cpp-armour/scripts/build-wasm.sh "${{ inputs.output-dir }}"
+      run: |
+        if bash cpp-armour/scripts/build-wasm.sh "${{ inputs.output-dir }}" > build-wasm.log 2>&1; then
+          tail -20 build-wasm.log
+        else
+          grep -E "error:|Error|FAILED|undefined" build-wasm.log | head -100 | sed 's/^/::error::/'
+          tail -40 build-wasm.log
+          exit 1
+        fi

@@ -1,5 +1,6 @@
 #include "armour/cv_pipeline.hpp"
 #include <algorithm>
+#include <cmath>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/video/tracking.hpp>
 
@@ -28,7 +29,9 @@ cv::Mat toGrayDownscaled(const uint8_t* rgba, int w, int h, float& scale) {
   const int kMaxDim = 640;
   if (std::max(w, h) > kMaxDim) {
     scale = (float)kMaxDim / (float)std::max(w, h);
-    cv::resize(gray, gray, cv::Size(), scale, scale, cv::INTER_AREA);
+    cv::Mat resized;
+    cv::resize(gray, resized, cv::Size(), scale, scale, cv::INTER_AREA);
+    gray = resized;
   }
   return gray;
 }

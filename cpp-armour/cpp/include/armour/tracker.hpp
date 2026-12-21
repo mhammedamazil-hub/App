@@ -65,8 +65,8 @@ class PoseTracker {
   float restShoulderW_ = 0.45f;
   std::array<OneEuro3, 22> filters_;
   std::array<int, 22> holdFrames_{};
-  std::array<Vec3, 22> lastGood_{};
-  std::array<Vec3, 22> smoothed_{};
+  std::vector<Vec3> lastGood_;
+  std::vector<Vec3> smoothed_;
   std::array<bool, 22> seen_{};
   float depth_ = 2.5f;
   float headSpanM_ = 0.155f;
