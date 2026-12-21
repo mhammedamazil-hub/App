@@ -76,6 +76,76 @@ function windingAgreement(g: THREE.BufferGeometry) {
 }
 
 /**
+ * The converted GLB's triangle winding is scrambled: only ~50% of triangles
+ * agree with their (correct) authored vertex normals, a converter artifact.
+ * Rendered as-is every piece falls back to DoubleSide and ~half the
+ * triangles shade with inverted normals - the shattered, glitchy suit.
+ * Flip each disagreeing triangle so winding matches the normals.
+ */
+function repairWinding(g: THREE.BufferGeometry) {
+  const pos = g.attributes.position as THREE.BufferAttribute | undefined;
+  const nor = g.attributes.normal as THREE.BufferAttribute | undefined;
+  if (!pos || !nor) return;
+  const index = g.index;
+  const tri = index ? Math.floor(index.count / 3) : Math.floor(pos.count / 3);
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  const c = new THREE.Vector3();
+  const e1 = new THREE.Vector3();
+  const e2 = new THREE.Vector3();
+  const fn = new THREE.Vector3();
+  const vn = new THREE.Vector3();
+  const t2 = new THREE.Vector3();
+  const disagree = (i0: number, i1: number, i2: number) => {
+    a.fromBufferAttribute(pos, i0);
+    b.fromBufferAttribute(pos, i1);
+    c.fromBufferAttribute(pos, i2);
+    e1.subVectors(b, a);
+    e2.subVectors(c, a);
+    fn.crossVectors(e1, e2);
+    vn.fromBufferAttribute(nor, i0);
+    t2.fromBufferAttribute(nor, i1);
+    vn.add(t2);
+    t2.fromBufferAttribute(nor, i2);
+    vn.add(t2);
+    return fn.dot(vn) < 0;
+  };
+  if (index) {
+    let flipped = 0;
+    for (let t = 0; t < tri; t++) {
+      const i0 = index.getX(t * 3);
+      const i1 = index.getX(t * 3 + 1);
+      const i2 = index.getX(t * 3 + 2);
+      if (disagree(i0, i1, i2)) {
+        index.setX(t * 3 + 1, i2);
+        index.setX(t * 3 + 2, i1);
+        flipped++;
+      }
+    }
+    if (flipped) index.needsUpdate = true;
+  } else {
+    // non-indexed path: swap vertex rows 1<->2 of disagreeing triangles
+    const attrs = Object.values(g.attributes) as THREE.BufferAttribute[];
+    for (let t = 0; t < tri; t++) {
+      const i0 = t * 3;
+      const i1 = t * 3 + 1;
+      const i2 = t * 3 + 2;
+      if (!disagree(i0, i1, i2)) continue;
+      for (const attr of attrs) {
+        const arr = attr.array as unknown as Float32Array;
+        const n = attr.itemSize;
+        const o1 = i1 * n;
+        const o2 = i2 * n;
+        const tmp = arr.slice(o1, o1 + n);
+        arr.copyWithin(o1, o2, o2 + n);
+        arr.set(tmp, o2);
+      }
+    }
+    for (const attr of attrs) attr.needsUpdate = true;
+  }
+}
+
+/**
  * The armour: independent GLB pieces (the Mark 85 converted by
  * tools/convert_mark85.py into the named piece set), each a SkinnedMesh bound
  * to ONE shared skeleton whose bone matrices are written directly from the
@@ -251,6 +321,7 @@ export class ArmourRig {
         const geom = src.geometry.clone();
         geom.applyMatrix4(src.matrixWorld);
         if (!geom.attributes.normal) geom.computeVertexNormals();
+        repairWinding(geom);
         const pos = geom.attributes.position as THREE.BufferAttribute;
         for (let i = 0; i < pos.count; i++) piece.restCenter.add(this.p.fromBufferAttribute(pos, i));
         count += pos.count;
@@ -262,6 +333,57 @@ export class ArmourRig {
         const matName = srcMat.name ?? "";
         const isSilver = /silver/i.test(matName);
         const isGlass = /glass/i.test(matName);
+        // Head-zone geometry repairs. The decimated conversion buried the
+        // eye slits behind the gold faceplate front (lights zmax 0.120 vs
+        // gold 0.129: only specks poked out) and left the gold front's
+        // zigzag lower hem showing the red shell through it like teeth at
+        // the mouth. Small rest-space offsets on the offending submeshes:
+        // eyes forward (+z) and slightly larger, gold hem stretched down
+        // over the gaps, faceplate layers separated in depth.
+        if (name === "helmet" && isGlow) {
+          geom.computeBoundingBox();
+          const cy = (geom.boundingBox!.min.y + geom.boundingBox!.max.y) / 2;
+          for (let i = 0; i < pos.count; i++) {
+            const x = pos.getX(i);
+            const y = pos.getY(i);
+            const z = pos.getZ(i);
+            if (Math.abs(x) < 0.055) pos.setXYZ(i, x * 1.18, cy + (y - cy) * 1.5, z + 0.016);
+            else pos.setXYZ(i, x, y, z + 0.016);
+          }
+          pos.needsUpdate = true;
+        } else if (name === "helmet" && /gold/i.test(matName)) {
+          // Stretch the zigzag lower hem down well past the faceplate's top
+          // edge so no see-through slit remains between the gold layers.
+          geom.computeBoundingBox();
+          const bb = geom.boundingBox!;
+          const skirtH = (bb.max.y - bb.min.y) * 0.5;
+          for (let i = 0; i < pos.count; i++) {
+            const y = pos.getY(i);
+            const t = clamp((bb.min.y + skirtH - y) / skirtH, 0, 1);
+            if (t > 0) pos.setY(i, y - 0.02 * t * t);
+          }
+          pos.needsUpdate = true;
+        } else if (name === "faceplate" && /gold/i.test(matName)) {
+          geom.translate(0, 0, 0.003);
+          // Stretch the band's top edge up behind the helmet gold hem,
+          // closing the mouth slit; the overlap is gold-on-gold.
+          geom.computeBoundingBox();
+          const fbb = geom.boundingBox!;
+          const fh = fbb.max.y - fbb.min.y;
+          const topBand = fh * 0.45;
+          for (let i = 0; i < pos.count; i++) {
+            const y = pos.getY(i);
+            const t = clamp((y - (fbb.max.y - topBand)) / topBand, 0, 1);
+            if (t > 0) pos.setY(i, y + 0.014 * t * t);
+          }
+          pos.needsUpdate = true;
+        } else if (name === "helmet_rear") {
+          // Keep the rear shell's interior from showing through the mouth
+          // slit between the gold layers.
+          geom.translate(0, 0, -0.004);
+        } else if (name === "faceplate" && /red/i.test(matName)) {
+          geom.translate(0, 0, -0.006);
+        }
         // Photoreal painted armour. The GLB authors the paint as full metal
         // (metalnessMap B ~= 0.98) with a very smooth roughness map
         // (G ~= 0.18-0.30): rendered literally that is a dark mirror - in a
@@ -292,7 +414,13 @@ export class ArmourRig {
               clearcoat: isGlass ? 0 : 0.55,
               clearcoatRoughness: 0.3,
             });
-        mat.side = cull ? THREE.FrontSide : THREE.DoubleSide;
+        // DoubleSide everywhere: the pieces are open shells and there are
+        // real see-through gaps between neighbouring plates (verified in
+        // the CPU harness with exact winding culling), which FrontSide
+        // would show as holes through the body. With the winding repaired
+        // above, back faces shade correctly under DoubleSide.
+        void cull;
+        mat.side = THREE.DoubleSide;
         if (isGlow) {
           mat.color.set(0xffffff);
           mat.emissive.set(0x8fe6ff);
