@@ -252,6 +252,9 @@ export class SuitController {
 
   update(now: number) {
     const rig = this.rig;
+    // Once attached, the body renders as one merged mesh (see ArmourRig);
+    // pieces only fly individually during ASSEMBLING/DETACHING.
+    rig.setAssembledMerged(this.state === "ARMOURED");
     if (this.state === "UNARMOURED" || this.state === "ARMOURED") {
       const vis = this.state === "ARMOURED";
       for (const name of rig.pieceNames) {

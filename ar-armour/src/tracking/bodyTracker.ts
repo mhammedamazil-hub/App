@@ -268,6 +268,8 @@ export class BodyTracker {
   private snapRender = true;
   private lastPoseT = 0;
   private backTimer = 0;
+  private mirrorTimer = 0;
+  private anatTimer = 0;
   private frontTimer = 0;
   private prevHips = new THREE.Vector3();
   private hipsVel = new THREE.Vector3();
@@ -400,23 +402,51 @@ export class BodyTracker {
     const nx = sy * uz - sz * uy;
     const ny = sz * ux - sx * uz;
     let nz = sx * uy - sy * ux;
-    nz /= Math.hypot(nx, ny, nz) || 1;
-    if (this.backFacing) {
-      this.frontTimer = this.faceScore > 0.55 ? this.frontTimer + dt : 0;
-      if (this.frontTimer > 0.25) {
-        this.backFacing = false;
-        this.frontTimer = 0;
-      }
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    const nnx = nx / nLen;
+    const nny = ny / nLen;
+    nz /= nLen;
+    // Nose-vs-shoulder-plane geometry: with anatomical labels the nose lies on
+    // the +normal side of the shoulder plane whether the person faces the
+    // camera or away; image-side labelling mirrors the normal and puts the
+    // nose on the negative side. Face visibility alone proved unreliable from
+    // behind (occluded face points keep high visibility), which previously
+    // left the tracker stuck on FRONT with the reactor facing the camera.
+    const shoulderW = Math.hypot(sx, sy, sz) || 1;
+    const noseSide =
+      (nnx * (W[0] - (W[44] + W[48]) / 2) -
+        nny * (W[1] - (W[45] + W[49]) / 2) -
+        nz * (W[2] - (W[46] + W[50]) / 2)) /
+      shoulderW;
+    if (noseSide < -0.05) {
+      this.mirrorTimer += dt;
+      this.anatTimer = 0;
+    } else if (noseSide > 0.05) {
+      this.anatTimer += dt;
+      this.mirrorTimer = 0;
     } else {
-      this.backTimer = this.faceScore < 0.3 ? this.backTimer + dt : 0;
-      if (this.backTimer > 0.3) {
-        this.backFacing = true;
-        this.backTimer = 0;
-      }
+      this.mirrorTimer = 0;
+      this.anatTimer = 0;
     }
-    // If the face says "back" but the labelled shoulders say "front" (or vice versa)
-    // MediaPipe has mirrored the skeleton: swap left/right. Hysteresis around 90°.
-    if (Math.abs(nz) > 0.2) this.swapped = Math.sign(nz) !== (this.backFacing ? -1 : 1);
+    if (this.mirrorTimer > 0.18) this.swapped = true;
+    else if (this.anatTimer > 0.18) this.swapped = false;
+    // Facing from the corrected torso normal; visibility breaks ties only.
+    const cnx = this.swapped ? -nnx : nnx;
+    const cnz = this.swapped ? -nz : nz;
+    const yawEst = (Math.atan2(cnx, cnz) * 180) / Math.PI;
+    const ayEst = Math.abs(yawEst);
+    if (ayEst > 135 || (this.faceScore < 0.22 && ayEst > 100)) {
+      this.backTimer += dt;
+      this.frontTimer = 0;
+    } else if (ayEst < 70 && this.faceScore > 0.35) {
+      this.frontTimer += dt;
+      this.backTimer = 0;
+    } else {
+      this.backTimer = 0;
+      this.frontTimer = 0;
+    }
+    if (this.backTimer > 0.22) this.backFacing = true;
+    else if (this.frontTimer > 0.15) this.backFacing = false;
     for (let i = 0; i < 33; i++) {
       const s = (this.swapped ? MIRROR[i] : i) * 4;
       const o = i * 4;
@@ -459,7 +489,14 @@ export class BodyTracker {
       // a large disagreement means real motion, not noise.
       const err = Math.abs(measured - this.depth);
       const rate = err > 0.12 ? 14 : err > 0.04 ? 7 : 2.2;
+      const prevDepth = this.depth;
       this.depth = this.depthFilter.approach(measured, dt, rate);
+      if (!this.resetPending) {
+        // Bound the per-update jump: at close range segments leave the frame
+        // and the median can swing, popping the whole suit's scale.
+        const maxDelta = prevDepth * 0.45 * dt + 0.02;
+        this.depth = clamp(this.depth, prevDepth - maxDelta, prevDepth + maxDelta);
+      }
     }
 
     const cam = (i: number, out: THREE.Vector3) =>
@@ -486,8 +523,9 @@ export class BodyTracker {
     // ---- per-user length calibration (slow EMA, only with good visibility) ----
     const a = this.resetPending ? 1 : 1 - Math.exp(-dt / 1.5);
     const v = (i: number) => Id[i * 4 + 3];
+    const freezeLengths = this.depth < 0.9 && !this.resetPending;
     const ema = (key: keyof BodyTracker["lengths"], value: number, ok: boolean) => {
-      if (ok && Number.isFinite(value)) this.lengths[key] += (value - this.lengths[key]) * a;
+      if (ok && !freezeLengths && Number.isFinite(value)) this.lengths[key] += (value - this.lengths[key]) * a;
     };
     ema("shoulderW", r.shoulder_L.distanceTo(r.shoulder_R), v(11) > 0.6 && v(12) > 0.6);
     ema("torso", sMid.distanceTo(r.hips), v(11) > 0.6 && v(23) > 0.5);
@@ -839,7 +877,7 @@ export class BodyTracker {
     for (const side of SIDES) {
       const h = this.hands[side];
       const age = now - h.lastSeen;
-      h.valid = age < 700;
+      h.valid = age < 1450;
       if (h.valid) {
         h.misses = 0;
       } else {
@@ -882,7 +920,7 @@ export class BodyTracker {
     const P = (i: number, out: THREE.Vector3) => out.set(w[i * 3] - w[0], -(w[i * 3 + 1] - w[1]), -(w[i * 3 + 2] - w[2]));
     const h = this.hands[side];
     const f = this.handFilters[side];
-    const stale = now - h.lastSeen > 500;
+    const stale = now - h.lastSeen > 1800;
     const dt = stale ? 1 / 15 : clamp((now - h.lastSeen) / 1000, 0.001, 0.3);
     if (stale) {
       f.y.reset();
@@ -1025,7 +1063,7 @@ export class BodyTracker {
       P(tip, p1).sub(P(dip, p0));
       const b3 = p2.angleTo(p1);
       const fb = (b1 + b2 + b3) / 3;
-      rawCurl[fi] = clamp((fb - 0.35) / 2.0, 0, 1);
+      rawCurl[fi] = clamp((fb - 0.5) / 1.8, 0, 1);
       if (fi > 0) {
         if (mc === 5) indexRatio = ratio;
         if (ratio < 1.25) curled++;
@@ -1036,7 +1074,10 @@ export class BodyTracker {
     // Light per-finger smoothing (same dt as the whole-hand filter).
     for (let fi = 0; fi < 5; fi++) {
       const prev = h.fingerCurl[fi];
-      h.fingerCurl[fi] = stale ? rawCurl[fi] : prev + (rawCurl[fi] - prev) * (1 - Math.exp(-dt * 14));
+      // Fixed blend per update (not dt-scaled): at ~1-3 Hz hand updates a
+      // dt-based term saturates to ~1 and the fingers snap every pass.
+      const blend = stale ? 1 : 0.5;
+      h.fingerCurl[fi] = prev + (rawCurl[fi] - prev) * blend;
     }
     h.curl = clamp(f.curl.filter(clamp((bend / 4 - 0.5) / 2.6, 0, 1), dt), 0, 1);
     // Pointing: index extended, middle/ring/pinky folded (thumb free).

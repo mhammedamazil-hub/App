@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import * as BufferGeometryUtils from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type { BodyTracker } from "@/tracking/bodyTracker";
 import {
   BONE_AXIS,
@@ -129,6 +130,16 @@ export class ArmourRig {
    *  model's reactor geometry); fallback is the old low-poly estimate. */
   private reactorNormalRest = new THREE.Vector3(0.005, 0.311, 0.95).normalize();
   private curlAxis: Record<Side, THREE.Vector3> = { R: new THREE.Vector3(0, 0, 1), L: new THREE.Vector3(0, 0, -1) };
+  /** One single mesh for the whole attached suit (ARMOURED state): rendering
+   * 29 pieces + finger sub-meshes re-skins every triangle through 29
+   * node updates per frame with visible z-fighting at overlaps, popping as
+   * pieces cross during motion. After assembly the body paints as one
+   * rigid piece with the leg/arm/helmet bones; the individual pieces are
+   * only shown during ASSEMBLING/DETACHING flights. Eye/cone/reactor/
+   * palm effects live outside this mesh and are toggled separately. */
+  private merged: THREE.Mesh | null = null;
+  private mergedBuilt = false;
+  private mergedVisible = false;
 
   // scratch
   private qChest = new THREE.Quaternion();
@@ -198,7 +209,7 @@ export class ArmourRig {
     this.restHipsQi.invert();
     for (const side of SIDES) {
       const fd = this.restDir[BONE_INDEX[`fingers_${side}`]];
-      this.curlAxis[side].crossVectors(fd, this.restPalmN[side]).normalize();
+      this.curlAxis[side].crossVectors(this.restPalmN[side], fd).normalize();
     }
 
     const gltf = await new GLTFLoader().loadAsync(url);
@@ -309,6 +320,49 @@ export class ArmourRig {
       if (mesh.isMesh) mesh.geometry.dispose();
     });
     this.measureHelmet();
+    this.buildMergedMesh();
+  }
+
+  /** Build the single merged mesh used in the attached (ARMOURED) state.
+   * All piece geometries share the same bone-skinning attributes, so they
+   * merge into one BufferGeometry with identical vertex deformation. */
+  private buildMergedMesh() {
+    if (this.mergedBuilt) return;
+    this.mergedBuilt = true;
+    const geos: THREE.BufferGeometry[] = [];
+    for (const piece of this.pieces.values()) {
+      if (piece.name === "eyes") continue;
+      for (const m of piece.meshes) geos.push(m.geometry);
+    }
+    if (geos.length === 0) return;
+    const srcMetal = [...this.pieces.values()].find((pc) => pc.name !== "eyes")?.metals[0];
+    const mergedMat = srcMetal ? srcMetal.clone() : new THREE.MeshStandardMaterial({ color: 0xb8bcc4, metalness: 0.9, roughness: 0.35 });
+    let mesh: THREE.Mesh;
+    if (typeof BufferGeometryUtils === "undefined") {
+      mesh = new THREE.Mesh(geos[0], mergedMat);
+    } else {
+      mesh = new THREE.Mesh(BufferGeometryUtils.mergeGeometries(geos) ?? geos[0], mergedMat);
+    }
+    mesh.frustumCulled = false;
+    mesh.visible = false;
+    this.group.add(mesh);
+    this.merged = mesh;
+  }
+
+  /** Toggle the rigid one-piece attached suit vs the loose flight pieces. */
+  setAssembledMerged(on: boolean) {
+    if (!this.merged) return;
+    this.mergedVisible = on;
+    if (on) {
+      for (const piece of this.pieces.values()) {
+        for (const m of piece.meshes) m.visible = false;
+      }
+    } else {
+      for (const piece of this.pieces.values()) {
+        for (const m of piece.meshes) m.visible = true;
+      }
+    }
+    this.merged.visible = on;
   }
 
   /**
@@ -401,9 +455,14 @@ export class ArmourRig {
 
   /**
    * Split a hand geometry into palm + five finger groups using its connected
-   * components (the source hand is made of many small islands). Finger islands
-   * are assigned by centroid x into five bins; the palm islands stay fixed.
-   * Returns sub-geometries with a hinge point per finger (at the knuckle row).
+   * components (the source hand is made of many small islands). Components
+   * are classified in wrist-relative rest space: extension along the
+   * wrist->knuckle axis separates distant digit fragments from the palm,
+   * and finger islands are binned by projection on the hand-width axis
+   * (fingerDir x palmNormal), thumb side first. Binning by centroid x fails
+   * because in this A-pose the x-order is finger-length order, not
+   * anatomical identity. Hinges sit slightly below the knuckle row.
+   * Returns sub-geometries with a hinge point per finger.
    */
   private splitHandGeometry(geom: THREE.BufferGeometry, side: Side) {
     const pos = geom.attributes.position as THREE.BufferAttribute;
@@ -450,24 +509,51 @@ export class ArmourRig {
       const s = Math.max(1, c.verts.size);
       c.cx /= s; c.cy /= s; c.cz /= s;
     }
-    const knuckleY = this.rest[`knuckle_${side}`]?.y ?? 0.93;
-    const palmThreshold = knuckleY - 0.005;
-    const fingerComps = [...comps.values()].filter((c) => c.cy <= palmThreshold);
-    let minX = Infinity, maxX = -Infinity;
-    for (const c of fingerComps) { minX = Math.min(minX, c.cx); maxX = Math.max(maxX, c.cx); }
-    if (!Number.isFinite(minX)) { minX = 0; maxX = 1; }
-    const span = Math.max(1e-6, maxX - minX);
-    const fingerByBinL = ["thumb", "index", "middle", "ring", "pinky"];
-    const fingerByBinR = ["pinky", "ring", "middle", "index", "thumb"];
+    // Hand-local rest axes: extension along wrist->knuckle, width across the
+    // palm (thumb side), thickness along the palm normal.
+    const wristRest = this.rest[`wrist_${side}`] ?? new THREE.Vector3();
+    const knuckleRest = this.rest[`knuckle_${side}`] ?? new THREE.Vector3(0, 0.93, 0);
+    const fDir = knuckleRest.clone().sub(wristRest);
+    const eK = fDir.length() || 1;
+    fDir.normalize();
+    const palmN = this.restPalmN[side];
+    const widthDir = new THREE.Vector3().crossVectors(fDir, palmN).normalize();
+    // Anatomical order along +widthDir (thumb -> pinky). For the left hand
+    // widthDir points thumb-ward; for the right hand it points pinky-ward,
+    // so the right-hand order is reversed.
+    const fOrder = side === "L"
+      ? ["thumb", "index", "middle", "ring", "pinky"]
+      : ["pinky", "ring", "middle", "index", "thumb"];
+    const fingerComps = [...comps.entries()]
+      .map(([root, c]) => {
+        const rel = new THREE.Vector3(c.cx, c.cy, c.cz).sub(wristRest);
+        return { root, c, ext: rel.dot(fDir) / eK, w: rel.dot(widthDir) };
+      })
+      .filter((x) => x.ext > 0.95);
+    // Nearest expected finger centre along the width axis, in absolute
+    // wrist-relative metres. Absolute centres stay stable when the hand
+    // geometry arrives as several source meshes (each split separately):
+    // a fragment near the middle of the palm is always "middle", wherever
+    // it was found. (Equal-width bins over the fragment range dropped
+    // labels whenever fragments clustered; x-binning mislabelled fingers
+    // outright in this A-pose.)
+    const centres = [-0.036, -0.018, 0, 0.018, 0.036];
     const groupOf = new Map<number, string>(); // root -> "palm" | finger name
-    const hingeAcc = new Map<string, { x: number; z: number; n: number }>();
-    for (const [root, c] of comps) {
-      if (c.cy > palmThreshold) { groupOf.set(root, "palm"); continue; }
-      const bin = clamp(Math.floor(((c.cx - minX) / span) * 5), 0, 4);
-      const finger = side === "L" ? fingerByBinL[bin] : fingerByBinR[bin];
-      groupOf.set(root, finger);
-      const acc = hingeAcc.get(finger) ?? { x: 0, z: 0, n: 0 };
-      acc.x += c.cx; acc.z += c.cz; acc.n++;
+    for (const [root] of comps) groupOf.set(root, "palm");
+    const hingeAcc = new Map<string, { v: THREE.Vector3; n: number }>();
+    for (const x of fingerComps) {
+      let bin = 0;
+      let best = Infinity;
+      for (let ci = 0; ci < 5; ci++) {
+        const d = Math.abs(x.w - centres[ci]);
+        if (d < best) { best = d; bin = ci; }
+      }
+      const finger = fOrder[bin];
+      groupOf.set(x.root, finger);
+      const acc = hingeAcc.get(finger) ?? { v: new THREE.Vector3(), n: 0 };
+      for (const vi of x.c.verts) {
+        acc.v.x += pos.getX(vi); acc.v.y += pos.getY(vi); acc.v.z += pos.getZ(vi); acc.n++;
+      }
       hingeAcc.set(finger, acc);
     }
     // Build one geometry per group.
@@ -504,8 +590,11 @@ export class ArmourRig {
       let hinge = new THREE.Vector3();
       if (g !== "palm") {
         const acc = hingeAcc.get(g);
-        if (acc && acc.n > 0) hinge.set(acc.x / acc.n, knuckleY, acc.z / acc.n);
-        else hinge.set(0, knuckleY, 0);
+        if (acc && acc.n > 0) {
+          hinge.copy(acc.v).multiplyScalar(1 / acc.n).addScaledVector(fDir, -0.018);
+        } else {
+          hinge.copy(knuckleRest).addScaledVector(fDir, -0.018);
+        }
       }
       out.push({ geometry: g2, finger: g === "palm" ? null : g, hinge });
     }
@@ -521,6 +610,9 @@ export class ArmourRig {
     for (const side of SIDES) {
       const piece = this.pieces.get(`hand_${side}`);
       if (!piece || piece.fingerMeshes.size === 0) continue;
+      // One rigid piece while attached: fingers hold the rest pose instead
+      // of articulating (they articulate again once pieces fly loose).
+      if (this.mergedVisible) continue;
       const ha = BONE_INDEX[`hand_${side}`];
       const handMatrix = this.bones[ha].matrixWorld;
       const h = t.hands[side];
@@ -534,7 +626,7 @@ export class ArmourRig {
           continue;
         }
         const curl = clamp(h.fingerCurl[fi] ?? 0, 0, 1);
-        const angle = curl * 1.5;
+        const angle = Math.min(1, Math.max(0, (curl - 0.08) / 0.92)) * 1.4;
         const hingeLive = this.tv.copy(hingeRest).applyMatrix4(handMatrix);
         this.mr.makeRotationAxis(this.curlAxis[side], angle);
         // M = T(hingeLive) * R * T(-hingeLive)
@@ -825,6 +917,14 @@ export class ArmourRig {
   }
 
   setPieceVisible(name: string, visible: boolean) {
+    // In the attached one-piece state the merged mesh is the suit; piece
+    // visibility requests from the assembly animation must not resurrect
+    // the individual meshes underneath it.
+    if (this.mergedVisible && name !== "eyes") {
+      const piece0 = this.pieces.get(name);
+      if (piece0) for (const m of piece0.meshes) m.visible = false;
+      return;
+    }
     const piece = this.pieces.get(name);
     if (!piece) return;
     for (const mesh of piece.meshes) mesh.visible = visible;
