@@ -251,7 +251,7 @@ export default function HUD(p: Props) {
             ))}
           </div>
           <Toggle label="ADAPTIVE QUALITY" value={s.adaptive} onChange={(v) => set({ adaptive: v })} />
-          <Toggle label="HIDE BODY (SEGMENTATION)" value={s.hideBody} onChange={(v) => set({ hideBody: v })} />
+          <Toggle label="ERASE ME — DIGITAL DOUBLE" value={s.hideBody} onChange={(v) => set({ hideBody: v })} />
           <Toggle label="HAND TRACKING" value={s.hands} onChange={(v) => set({ hands: v })} />
           <Toggle label="ALIGNMENT DEBUG (3D)" value={s.debug} onChange={(v) => set({ debug: v })} />
           <div className="mt-2 flex items-center justify-between px-2">
@@ -321,6 +321,7 @@ export default function HUD(p: Props) {
               <li>• ✊ Raise one hand above your shoulder and close your fist → suit assembles. Repeat → suit detaches.</li>
               <li>• ✋ Armoured: hold an open palm for 5 s → repulsor fires wherever that palm points (either/both hands).</li>
               <li>• 🤏 Armoured: pinch thumb + index finger for a moment → open/close the helmet and reveal your face.</li>
+              <li>• ⚙️ Settings → “ERASE ME — DIGITAL DOUBLE”: computer vision removes your real body live; only the 3D suit remains, copying your pose. Turn it off any time to see yourself again.</li>
               <li>• Needs HTTPS (this preview link) or http://localhost on the device itself.</li>
             </ul>
             <p className="mt-6 text-[10px] text-white/35">

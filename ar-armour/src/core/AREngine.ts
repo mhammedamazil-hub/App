@@ -92,15 +92,11 @@ function p95(buf: Float32Array, count: number): number {
   const sorted = Array.from(buf.subarray(0, count)).sort((a, b) => a - b);
   return sorted[Math.min(count - 1, Math.floor(count * 0.95))] ?? 0;
 }
-const smooth = (x: number, a: number, b: number) => {
-  const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
-  return t * t * (3 - 2 * t);
-};
-
-function suitMaskTarget(st: SuitState, p: number) {
-  if (st === "ARMOURED") return 1;
-  if (st === "UNARMOURED") return 0;
-  return st === "ASSEMBLING" ? smooth(p, 0.1, 0.8) : smooth(p, 0.25, 0.9);
+/** Erase-me strength target: complete erase whenever the body is tracked
+ * (the 3D suit alone mimics the user); drops to 0 when tracking is lost so
+ * the real person reappears and can reposition to recover the lock. */
+function eraseTarget(hideBody: boolean, tracked: boolean) {
+  return hideBody && tracked ? 1 : 0;
 }
 
 function hasWebGL2() {
@@ -634,7 +630,7 @@ export class AREngine {
     this.envLight.update(video, now, dt);
 
     // ---- body hiding: segmentation mask + clean background plate ----
-    const maskTarget = this.settings.hideBody && tracker.valid ? suitMaskTarget(st, this.suit.progress) : 0;
+    const maskTarget = eraseTarget(this.settings.hideBody, tracker.valid);
     this.bg.maskStrength += (maskTarget - this.bg.maskStrength) * (1 - Math.exp(-dt * 6));
     // An open helmet reveals the real face through a tracked hole in the
     // occlusion mask; the hole follows the live head bone, not a fixed screen UV.

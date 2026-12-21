@@ -29,6 +29,21 @@ interface Flight {
   done: boolean;
   launched: boolean;
   anchor: THREE.Vector3;
+  /** deterministic fold profile: axis flattened while folded + amounts */
+  foldAxis: number;
+  foldFlat: number;
+  foldShrink: number;
+}
+
+/** Stable per-piece fold profile (hash of the piece name). */
+function foldProfile(piece: string) {
+  let h = 0;
+  for (let i = 0; i < piece.length; i++) h = (h * 31 + piece.charCodeAt(i)) >>> 0;
+  return {
+    foldAxis: h % 3,
+    foldFlat: 0.55 + (h % 5) * 0.06,
+    foldShrink: 0.38 + ((h >> 3) % 5) * 0.06,
+  };
 }
 
 export interface FrameContext {
@@ -109,6 +124,9 @@ export class SuitController {
   private qs = new THREE.Quaternion();
   private m = new THREE.Matrix4();
   private mt = new THREE.Matrix4();
+  private ms = new THREE.Matrix4();
+  private sv = new THREE.Vector3();
+  private fs = [1, 1, 1];
   private zero = new THREE.Vector3();
 
   constructor(private rig: ArmourRig) {}
@@ -191,6 +209,7 @@ export class SuitController {
           done: false,
           launched: false,
           anchor: new THREE.Vector3(),
+          ...foldProfile(name),
         });
       }
     }
@@ -231,6 +250,7 @@ export class SuitController {
           done: false,
           launched: false,
           anchor: P.clone(),
+          ...foldProfile(name),
         });
       }
     });
@@ -292,11 +312,17 @@ export class SuitController {
         this.qs.setFromAxisAngle(f.spinAxis, f.spin * (1 - er));
         this.q.premultiply(this.qs);
         rig.pieceCenter(f.piece, this.c);
-        // M = T(c + off) * R(q) * T(-c)
+        // Foldable armour: pieces travel folded flat/small like collapsed
+        // plates, then unfold in the last stretch and dock at full size.
+        const ft = easeOutCubic(Math.min(1, Math.max(0, (u - 0.45) / 0.55)));
+        this.foldScales(f, 1 - ft, ft);
+        // M = T(c + off) * R(q) * S(fold) * T(-c)
         this.m.makeRotationFromQuaternion(this.q);
+        this.ms.makeScale(this.fs[0], this.fs[1], this.fs[2]);
+        this.m.multiply(this.ms);
         this.mt.makeTranslation(-this.c.x, -this.c.y, -this.c.z);
         this.m.multiply(this.mt);
-        this.m.setPosition(this.zero.set(0, 0, 0).add(this.c).add(this.off).add(this.rotMinus(this.q, this.c)));
+        this.m.setPosition(this.zero.copy(this.c).add(this.off).add(this.rotMinus(this.q, this.c)));
         rig.setPieceOffset(f.piece, this.m);
         rig.setPieceVisible(f.piece, true);
       } else {
@@ -320,8 +346,13 @@ export class SuitController {
         bezier(f.p0, f.c1, f.c2, f.p3, e, this.off);
         this.q.setFromAxisAngle(f.spinAxis, f.spin * e);
         rig.pieceCenter(f.piece, this.c);
-        // M = T(anchor + off) * R(q) * T(-c)  -> world-anchored, independent of the body
+        // Reverse fold: plates collapse flat as they leave the body.
+        const ft = easeInCubic(Math.min(1, u * 1.2));
+        this.foldScales(f, ft, 1 - ft);
+        // M = T(anchor + off) * R(q) * S(fold) * T(-c) -> world-anchored
         this.m.makeRotationFromQuaternion(this.q);
+        this.ms.makeScale(this.fs[0], this.fs[1], this.fs[2]);
+        this.m.multiply(this.ms);
         this.mt.makeTranslation(-this.c.x, -this.c.y, -this.c.z);
         this.m.multiply(this.mt);
         this.m.setPosition(this.zero.copy(f.anchor).add(this.off).add(this.rotMinus(this.q, this.c)));
@@ -338,8 +369,18 @@ export class SuitController {
   }
 
   private rm = new THREE.Vector3();
-  /** returns -(R * c): translation part of R * T(-c) */
+  /** returns -(R * S * c): translation part of R * S * T(-c) */
   private rotMinus(q: THREE.Quaternion, c: THREE.Vector3) {
-    return this.rm.copy(c).applyQuaternion(q).multiplyScalar(-1);
+    return this.rm.copy(c).multiply(this.sv.set(this.fs[0], this.fs[1], this.fs[2])).applyQuaternion(q).multiplyScalar(-1);
+  }
+
+  /** Per-axis fold scales into this.fs. k=1 fully folded, k=0 docked/full size. */
+  private foldScales(f: Flight, k: number, unfoldT: number) {
+    const overshoot = 1 + 0.045 * Math.sin(Math.min(1, Math.max(0, unfoldT)) * Math.PI);
+    const uni = (1 - f.foldShrink * k) * overshoot;
+    const flat = uni * (1 - f.foldFlat * k);
+    this.fs[0] = f.foldAxis === 0 ? flat : uni;
+    this.fs[1] = f.foldAxis === 1 ? flat : uni;
+    this.fs[2] = f.foldAxis === 2 ? flat : uni;
   }
 }

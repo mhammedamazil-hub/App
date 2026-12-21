@@ -29,7 +29,7 @@ import type { ArmourMeta } from "@/tracking/skeleton";
 import type { PoseFrame } from "@/vision/landmarker";
 import type { BodyTracker as BodyTrackerInstance } from "@/tracking/bodyTracker";
 import { assetPath, BASE_PATH } from "@/config/paths";
-import { clampThresholds, DEFAULT_VISION_THRESHOLDS } from "@/vision/landmarker";
+import { clampThresholds, DEFAULT_VISION_THRESHOLDS, SEGMENTER_MODEL_REMOTE_URL } from "@/vision/landmarker";
 import { DEFAULT_CONFIG } from "@/config/defaults";
 
 const { OneEuro } = await import("@/tracking/oneEuro");
@@ -169,6 +169,24 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
 
   const finite = rig.bones.every((b) => b.matrixWorld.elements.every(Number.isFinite));
   check("bone matrices finite at rest", finite);
+
+  // Regression: the attached-state merged suit must be a SkinnedMesh bound to
+  // the skeleton with every piece's vertices merged. A plain Mesh silently
+  // dropped skinning and the whole suit vanished the moment assembly finished.
+  const merged = (rig as unknown as { merged: THREE.SkinnedMesh | null }).merged;
+  let pieceVerts = 0;
+  for (const piece of rig.pieces.values()) {
+    if (piece.name === "eyes") continue;
+    for (const m of piece.meshes) pieceVerts += m.geometry.attributes.position.count;
+  }
+  check("merged suit is a bound SkinnedMesh",
+    merged instanceof THREE.SkinnedMesh && (merged.bindMode === THREE.DetachedBindMode),
+    merged ? merged.bindMode : "null");
+  check("merged suit contains every piece vertex (excl. eyes)",
+    !!merged && merged.geometry.attributes.position.count === pieceVerts,
+    `${merged?.geometry.attributes.position?.count} vs ${pieceVerts}`);
+  check("segmenter model is the selfie segmentation model",
+    SEGMENTER_MODEL_REMOTE_URL.includes("selfie_segmentation"), SEGMENTER_MODEL_REMOTE_URL);
 
   const tmp = new THREE.Vector3();
   for (const name of ["chest", "thigh_L", "forearm_R"]) {
