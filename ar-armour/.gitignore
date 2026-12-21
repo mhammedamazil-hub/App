@@ -1,0 +1,6 @@
+node_modules/
+.next/
+out/
+.api-stash-pages/
+next-env.d.ts
+*.tsbuildinfo

@@ -6,10 +6,11 @@ The launcher includes 15 creative apps and ArtCraft Launcher. AniCraft and ArtCr
 
 ## Deployment and updates
 
-- Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. Merging changes to `site/`, `scripts/`, or the workflow into `main` starts a deployment. You can also run **Deploy Craft apps to GitHub Pages** manually from Actions.
+- Set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. Merging changes to `site/`, `scripts/`, `ar-armour/`, or the workflow into `main` starts a deployment. You can also run **Deploy site + AR Armour to GitHub Pages** manually from Actions.
 - `scripts/releases.tsv` pins each app's repository, archive prefix and version. To update an app, change its version to an existing release containing the corresponding web ZIP and `SHA256SUMS.txt`, then deploy again. Add newly published apps to this list and link them from `site/index.html`.
 - The workflow uses GitHub CLI to download each archive and checksum file, verifies each archive's SHA-256 against the upstream checksum, then deploys all sites together. An unavailable release or failed checksum stops the deployment so a partial site is not published. The WebAssembly files are not committed to this repository. Checksums detect corruption but are not independent signature verification.
 - Each app is under its own path, for example `/App/deckcraft/`. The previous DeckCraft root URL now opens the launcher instead.
+- The Mark 85 AR app in `ar-armour/` is built as a static export (`ar-armour/scripts/build-pages.sh`, base path `/<repo>/ar-armour`) and deployed at `/App/ar-armour/`, linked from the landing page. It has no server routes on Pages — camera/config fall back to built-in defaults there while inference stays on-device.
 
 Check Actions for deployment errors. Pages must be available for the repository and the `github-pages` environment must allow `main`. Apps and included documentation are provided by their upstream projects under their respective licenses.
 

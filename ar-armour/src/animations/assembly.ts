@@ -1,0 +1,342 @@
+import * as THREE from "three";
+import type { ArmourRig } from "@/rendering/armourRig";
+import { ASSEMBLY_SEQUENCE } from "@/tracking/skeleton";
+
+export type SuitState = "UNARMOURED" | "ASSEMBLING" | "ARMOURED" | "DETACHING";
+
+type Ease = (t: number) => number;
+const easeInOutCubic: Ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+const easeOutQuart: Ease = (t) => 1 - Math.pow(1 - t, 4);
+const easeInOutQuint: Ease = (t) => (t < 0.5 ? 16 * t ** 5 : 1 - Math.pow(-2 * t + 2, 5) / 2);
+const easeOutCubic: Ease = (t) => 1 - Math.pow(1 - t, 3);
+const easeInCubic: Ease = (t) => t * t * t;
+const easeInQuad: Ease = (t) => t * t;
+
+type SpawnKind = "below" | "side" | "top" | "camera" | "behind";
+
+interface Flight {
+  piece: string;
+  start: number;
+  dur: number;
+  p0: THREE.Vector3;
+  c1: THREE.Vector3;
+  c2: THREE.Vector3;
+  p3: THREE.Vector3;
+  q0: THREE.Quaternion;
+  spinAxis: THREE.Vector3;
+  spin: number;
+  ease: Ease;
+  done: boolean;
+  launched: boolean;
+  anchor: THREE.Vector3;
+}
+
+export interface FrameContext {
+  tanHalfFovY: number;
+  aspect: number;
+  hips: THREE.Vector3;
+}
+
+const rand = (a: number, b: number) => a + Math.random() * (b - a);
+const pick = <T,>(arr: T[]) => arr[Math.floor(Math.random() * arr.length)];
+const IDENTITY = new THREE.Matrix4();
+const IDENT_Q = new THREE.Quaternion();
+
+function randomQuat(out: THREE.Quaternion) {
+  const u1 = Math.random();
+  const u2 = Math.random() * Math.PI * 2;
+  const u3 = Math.random() * Math.PI * 2;
+  const s1 = Math.sqrt(1 - u1);
+  const s2 = Math.sqrt(u1);
+  return out.set(s1 * Math.sin(u2), s1 * Math.cos(u2), s2 * Math.sin(u3), s2 * Math.cos(u3));
+}
+
+function sideSign(piece: string) {
+  if (piece.endsWith("_L")) return 1; // person's left = +X when facing the camera
+  if (piece.endsWith("_R")) return -1;
+  return Math.random() < 0.5 ? -1 : 1;
+}
+
+function spawnKind(piece: string): SpawnKind {
+  if (/^(boot|shin|knee)/.test(piece)) return Math.random() < 0.7 ? "below" : "side";
+  if (/^(thigh|waist|pelvis)/.test(piece)) return "side";
+  if (piece === "chest" || piece === "arc_reactor" || piece === "faceplate") return "camera";
+  if (piece === "back") return "behind";
+  if (/^(ribs|abdomen)/.test(piece)) return Math.random() < 0.5 ? "side" : "camera";
+  if (/^(shoulder|upperarm|forearm|hand)/.test(piece)) return "side";
+  if (/^(helmet|neck)/.test(piece)) return Math.random() < 0.6 ? "top" : "behind";
+  return "side";
+}
+
+function detachKind(piece: string): SpawnKind {
+  if (/^(boot|shin|knee|thigh)/.test(piece)) return pick<SpawnKind>(["below", "side"]);
+  if (/^(helmet|faceplate|neck)/.test(piece)) return pick<SpawnKind>(["top", "camera", "behind"]);
+  if (/^(chest|arc_reactor|abdomen)/.test(piece)) return pick<SpawnKind>(["camera", "side"]);
+  return pick<SpawnKind>(["side", "side", "top", "behind"]);
+}
+
+function bezier(p0: THREE.Vector3, c1: THREE.Vector3, c2: THREE.Vector3, p3: THREE.Vector3, t: number, out: THREE.Vector3) {
+  const it = 1 - t;
+  const a = it * it * it;
+  const b = 3 * it * it * t;
+  const c = 3 * it * t * t;
+  const d = t * t * t;
+  return out.set(
+    a * p0.x + b * c1.x + c * c2.x + d * p3.x,
+    a * p0.y + b * c1.y + c * c2.y + d * p3.y,
+    a * p0.z + b * c1.z + c * c2.z + d * p3.z,
+  );
+}
+
+/**
+ * Suit state machine + per-piece cinematic flight animation.
+ * Assembly offsets are BODY-RELATIVE (pieces home in on the moving body);
+ * detachment offsets are WORLD-ANCHORED at the release point (pieces leave the body).
+ */
+export class SuitController {
+  state: SuitState = "UNARMOURED";
+  progress = 0;
+  stateSince = 0;
+  flights: Flight[] = [];
+  onAttach: ((piece: string, pos: THREE.Vector3) => void) | null = null;
+  onRelease: ((piece: string, pos: THREE.Vector3) => void) | null = null;
+  onStateChange: ((s: SuitState) => void) | null = null;
+
+  private t0 = 0;
+  private c = new THREE.Vector3();
+  private off = new THREE.Vector3();
+  private q = new THREE.Quaternion();
+  private qs = new THREE.Quaternion();
+  private m = new THREE.Matrix4();
+  private mt = new THREE.Matrix4();
+  private zero = new THREE.Vector3();
+
+  constructor(private rig: ArmourRig) {}
+
+  get busy() {
+    return this.state === "ASSEMBLING" || this.state === "DETACHING";
+  }
+
+  private setState(s: SuitState, now: number) {
+    this.state = s;
+    this.stateSince = now;
+    this.onStateChange?.(s);
+  }
+
+  trigger(now: number, ctx: FrameContext): boolean {
+    if (this.state === "UNARMOURED") {
+      this.startAssembly(now, ctx);
+      return true;
+    }
+    if (this.state === "ARMOURED") {
+      this.startDetach(now, ctx);
+      return true;
+    }
+    return false;
+  }
+
+  private offscreen(kind: SpawnKind, P: THREE.Vector3, ctx: FrameContext, sign: number, out: THREE.Vector3) {
+    const d = Math.max(0.6, -P.z);
+    const halfH = d * ctx.tanHalfFovY;
+    const halfW = halfH * ctx.aspect;
+    switch (kind) {
+      case "below":
+        return out.set(P.x + sign * rand(0.1, 0.6) * halfW, -rand(1.3, 1.5) * halfH, P.z + rand(-0.4, 0.7));
+      case "side":
+        return out.set(sign * rand(1.25, 1.6) * halfW, P.y + rand(-0.35, 0.35) * halfH, P.z + rand(-0.6, 0.9));
+      case "top":
+        return out.set(P.x + rand(-0.6, 0.6) * halfW, rand(1.3, 1.5) * halfH, P.z + rand(-0.5, 0.5));
+      case "camera":
+        return out.set(rand(-0.14, 0.14), rand(-0.1, 0.1), -0.3);
+      case "behind":
+      default:
+        return out.set(P.x + sign * rand(0.4, 1.0), P.y + rand(0.1, 0.6), P.z - rand(2.0, 3.0));
+    }
+  }
+
+  private startAssembly(now: number, ctx: FrameContext) {
+    this.flights = [];
+    for (const [names, t] of ASSEMBLY_SEQUENCE) {
+      for (const name of names) {
+        if (!this.rig.pieces.has(name)) continue;
+        const P = this.rig.pieceCenter(name, new THREE.Vector3());
+        const kind = spawnKind(name);
+        const sign = sideSign(name);
+        const S = this.offscreen(kind, P, ctx, sign, new THREE.Vector3());
+        const p0 = S.sub(P);
+        const out = new THREE.Vector3().subVectors(P, ctx.hips);
+        out.z = 0;
+        if (out.lengthSq() < 1e-4) out.set(sign, 0.2, 0);
+        out.normalize();
+        out.z = 0.6;
+        out.normalize();
+        const c2 = out.multiplyScalar(rand(0.2, 0.38));
+        const swirl = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-0.5, 0.5)).normalize().multiplyScalar(rand(0.25, 0.6));
+        const c1 = p0.clone().multiplyScalar(rand(0.4, 0.6)).add(swirl);
+        const ignition = name === "arc_reactor" || name === "chest";
+        const helmetPiece = name === "helmet" || name === "helmet_rear" || name === "faceplate";
+        this.flights.push({
+          piece: name,
+          start: t * 0.92 + (names.length > 1 ? rand(0, 0.12) : 0),
+          // Reactor and helmet get a slower, heavier Mark-style arrival.
+          dur: ignition ? rand(1.25, 1.5) : helmetPiece ? rand(1.15, 1.45) : kind === "camera" ? rand(1.0, 1.3) : rand(0.85, 1.25),
+          p0,
+          c1,
+          c2,
+          p3: new THREE.Vector3(),
+          q0: randomQuat(new THREE.Quaternion()),
+          spinAxis: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(),
+          spin: (ignition || helmetPiece ? rand(0.45, 1.1) : rand(1.5, 3.2)) * Math.PI * (Math.random() < 0.5 ? -1 : 1),
+          ease: ignition ? easeInOutQuint : helmetPiece ? easeInOutCubic : pick([easeInOutCubic, easeOutQuart, easeInOutQuint]),
+          done: false,
+          launched: false,
+          anchor: new THREE.Vector3(),
+        });
+      }
+    }
+    for (const name of this.rig.pieceNames) this.rig.setPieceVisible(name, false);
+    this.t0 = now;
+    this.progress = 0;
+    this.setState("ASSEMBLING", now);
+  }
+
+  private startDetach(now: number, ctx: FrameContext) {
+    this.flights = [];
+    const seq = [...ASSEMBLY_SEQUENCE].reverse();
+    seq.forEach(([names], idx) => {
+      for (const name of names) {
+        if (!this.rig.pieces.has(name)) continue;
+        const P = this.rig.pieceCenter(name, new THREE.Vector3());
+        const sign = sideSign(name);
+        const S = this.offscreen(detachKind(name), P, ctx, sign, new THREE.Vector3());
+        const p3 = S.sub(P);
+        const out = new THREE.Vector3().subVectors(P, ctx.hips);
+        out.z = 0.3;
+        out.normalize();
+        const c1 = out.clone().multiplyScalar(rand(0.06, 0.14));
+        const swirl = new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize().multiplyScalar(rand(0.2, 0.5));
+        const c2 = p3.clone().multiplyScalar(0.45).add(swirl);
+        this.flights.push({
+          piece: name,
+          start: idx * 0.085 + rand(0, 0.05),
+          dur: rand(0.85, 1.25),
+          p0: new THREE.Vector3(),
+          c1,
+          c2,
+          p3,
+          q0: new THREE.Quaternion(),
+          spinAxis: new THREE.Vector3(rand(-1, 1), rand(-1, 1), rand(-1, 1)).normalize(),
+          spin: rand(1.2, 3.0) * Math.PI * (Math.random() < 0.5 ? -1 : 1),
+          ease: pick([easeInCubic, easeInQuad]),
+          done: false,
+          launched: false,
+          anchor: P.clone(),
+        });
+      }
+    });
+    this.t0 = now;
+    this.progress = 1;
+    this.setState("DETACHING", now);
+  }
+
+  /** instantly set a state (used when tracking is lost mid-sequence or for resets) */
+  snapTo(state: "UNARMOURED" | "ARMOURED", now: number) {
+    this.flights = [];
+    this.progress = state === "ARMOURED" ? 1 : 0;
+    for (const name of this.rig.pieceNames) {
+      this.rig.setPieceOffset(name, IDENTITY);
+      this.rig.setPieceVisible(name, state === "ARMOURED");
+    }
+    this.setState(state, now);
+  }
+
+  update(now: number) {
+    const rig = this.rig;
+    if (this.state === "UNARMOURED" || this.state === "ARMOURED") {
+      const vis = this.state === "ARMOURED";
+      for (const name of rig.pieceNames) {
+        rig.setPieceOffset(name, IDENTITY);
+        rig.setPieceVisible(name, vis);
+      }
+      this.progress = vis ? 1 : 0;
+      return;
+    }
+    const t = (now - this.t0) / 1000;
+    let done = 0;
+    const assembling = this.state === "ASSEMBLING";
+    for (const f of this.flights) {
+      const u = (t - f.start) / f.dur;
+      if (assembling) {
+        if (u <= 0) {
+          rig.setPieceVisible(f.piece, false);
+          continue;
+        }
+        if (u >= 1) {
+          rig.setPieceOffset(f.piece, IDENTITY);
+          rig.setPieceVisible(f.piece, true);
+          if (!f.done) {
+            f.done = true;
+            rig.flashPiece(f.piece);
+            this.onAttach?.(f.piece, rig.pieceCenter(f.piece, this.c));
+          }
+          done++;
+          continue;
+        }
+        const e = f.ease(u);
+        bezier(f.p0, f.c1, f.c2, f.p3, e, this.off);
+        const er = easeOutCubic(Math.min(1, u * 1.15));
+        this.q.slerpQuaternions(f.q0, IDENT_Q, er);
+        this.qs.setFromAxisAngle(f.spinAxis, f.spin * (1 - er));
+        this.q.premultiply(this.qs);
+        rig.pieceCenter(f.piece, this.c);
+        // M = T(c + off) * R(q) * T(-c)
+        this.m.makeRotationFromQuaternion(this.q);
+        this.mt.makeTranslation(-this.c.x, -this.c.y, -this.c.z);
+        this.m.multiply(this.mt);
+        this.m.setPosition(this.zero.set(0, 0, 0).add(this.c).add(this.off).add(this.rotMinus(this.q, this.c)));
+        rig.setPieceOffset(f.piece, this.m);
+        rig.setPieceVisible(f.piece, true);
+      } else {
+        if (u <= 0) {
+          rig.setPieceOffset(f.piece, IDENTITY);
+          rig.setPieceVisible(f.piece, true);
+          continue;
+        }
+        if (!f.launched) {
+          f.launched = true;
+          rig.pieceCenter(f.piece, f.anchor);
+          this.onRelease?.(f.piece, f.anchor);
+        }
+        if (u >= 1) {
+          rig.setPieceVisible(f.piece, false);
+          f.done = true;
+          done++;
+          continue;
+        }
+        const e = f.ease(u);
+        bezier(f.p0, f.c1, f.c2, f.p3, e, this.off);
+        this.q.setFromAxisAngle(f.spinAxis, f.spin * e);
+        rig.pieceCenter(f.piece, this.c);
+        // M = T(anchor + off) * R(q) * T(-c)  -> world-anchored, independent of the body
+        this.m.makeRotationFromQuaternion(this.q);
+        this.mt.makeTranslation(-this.c.x, -this.c.y, -this.c.z);
+        this.m.multiply(this.mt);
+        this.m.setPosition(this.zero.copy(f.anchor).add(this.off).add(this.rotMinus(this.q, this.c)));
+        rig.setPieceOffset(f.piece, this.m);
+        rig.setPieceVisible(f.piece, true);
+      }
+    }
+    const n = Math.max(1, this.flights.length);
+    this.progress = assembling ? done / n : 1 - done / n;
+    if (done >= this.flights.length) {
+      this.flights = [];
+      this.setState(assembling ? "ARMOURED" : "UNARMOURED", now);
+    }
+  }
+
+  private rm = new THREE.Vector3();
+  /** returns -(R * c): translation part of R * T(-c) */
+  private rotMinus(q: THREE.Quaternion, c: THREE.Vector3) {
+    return this.rm.copy(c).applyQuaternion(q).multiplyScalar(-1);
+  }
+}
