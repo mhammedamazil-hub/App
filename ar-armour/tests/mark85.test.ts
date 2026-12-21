@@ -178,13 +178,13 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
   const merged = (rig as unknown as { merged: THREE.SkinnedMesh | null }).merged;
   let pieceVerts = 0;
   for (const piece of rig.pieces.values()) {
-    if (piece.name === "eyes") continue;
+    if (piece.name === "eyes" || piece.name === "hand_L" || piece.name === "hand_R") continue;
     for (const m of piece.meshes) pieceVerts += m.geometry.attributes.position.count;
   }
   check("merged suit is a bound SkinnedMesh",
     merged instanceof THREE.SkinnedMesh && (merged.bindMode === THREE.DetachedBindMode),
     merged ? merged.bindMode : "null");
-  check("merged suit contains every piece vertex (excl. eyes)",
+  check("merged suit contains every piece vertex (excl. eyes+hands: hands stay separate for finger articulation)",
     !!merged && merged.geometry.attributes.position.count === pieceVerts,
     `${merged?.geometry.attributes.position?.count} vs ${pieceVerts}`);
   check("segmenter model is the selfie segmenter model",
@@ -263,6 +263,27 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
     rigSrc.includes("rigDt") && rigSrc.includes("angle < 0.04"), "");
   check("adaptive quality needs two slow checks + dynamic pose budget",
     engSrc.includes("badChecks") && engSrc.includes("budgetFps"), "");
+}
+
+{
+  const asmSrc = readFileSync(path.join(here, "../src/animations/assembly.ts"), "utf8");
+  const rigSrc2 = readFileSync(path.join(here, "../src/rendering/armourRig.ts"), "utf8");
+  const btSrc2 = readFileSync(path.join(here, "../src/tracking/bodyTracker.ts"), "utf8");
+  const hudSrc = readFileSync(path.join(here, "../src/components/HUD.tsx"), "utf8");
+  const skelSrc = readFileSync(path.join(here, "../src/tracking/skeleton.ts"), "utf8");
+  check("default assembly mode is normal (nanotech opt-in)", DEFAULT_CONFIG.armour.assemblyMode === "normal", DEFAULT_CONFIG.armour.assemblyMode);
+  check("assembly has nanotech reactor-flow mode + Mark 42 hesitation",
+    asmSrc.includes("startNanoAssembly") && asmSrc.includes("onNanoFlow") && asmSrc.includes("hesitate"), "");
+  check("Mark 42 boot order launches gauntlets first, faceplate last",
+    skelSrc.includes('[["hand_L", "hand_R"], 0.0]') && skelSrc.includes('[["faceplate"], 3.75]'), "");
+  check("merged suit excludes hands so fingers articulate while armoured",
+    rigSrc2.includes('piece.name === "hand_L" || piece.name === "hand_R"') && rigSrc2.includes("MAX_ANGLE"), "");
+  check("photoreal clearcoat physical materials + contact shadow",
+    rigSrc2.includes("MeshPhysicalMaterial") && rigSrc2.includes("clearcoat") && rigSrc2.includes("updateShadow"), "");
+  check("tracker exposes per-finger extended flags",
+    btSrc2.includes("fingerExtended"), "");
+  check("HUD has NANOTECH suit-up mode switch + suit button",
+    hudSrc.includes("SUIT-UP MODE") && hudSrc.includes("NANOTECH") && hudSrc.includes("SUIT UP"), "");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

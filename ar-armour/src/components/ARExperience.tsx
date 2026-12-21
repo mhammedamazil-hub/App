@@ -29,6 +29,7 @@ export default function ARExperience() {
     quality: DEFAULT_CONFIG.quality,
     adaptive: DEFAULT_CONFIG.adaptiveQuality,
     hideBody: DEFAULT_CONFIG.armour.hideBody && QUALITY_PRESETS[DEFAULT_CONFIG.quality].segmentation,
+    assemblyMode: DEFAULT_CONFIG.armour.assemblyMode,
     landmarks: "auto",
     hands: true,
     debug: false,

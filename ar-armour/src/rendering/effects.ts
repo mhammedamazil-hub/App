@@ -350,6 +350,18 @@ export class EffectsSystem {
   }
 
   /** golden sparks when a piece locks onto the body */
+  /** nanotech stream: liquid particles flow from the chest reactor out to a forming shell piece */
+  nanoFlow(from: THREE.Vector3, to: THREE.Vector3, dur: number, count: number) {
+    const dir = this.tv.subVectors(to, from).clone();
+    for (let i = 0; i < count; i++) {
+      const p = this.tv2.copy(from).add(this.tv.set(rand(-0.03, 0.03), rand(-0.03, 0.03), rand(-0.02, 0.03)));
+      const speed = (0.65 + Math.random() * 0.5) / Math.max(dur, 0.05);
+      const v = this.tv3.copy(dir).multiplyScalar(speed);
+      const gold = Math.random() < 0.35;
+      this.pool.spawn(p, v, dur * rand(0.7, 1.05), rand(0.008, 0.02), gold ? 1 : 0.55, gold ? 0.78 : 0.85, gold ? 0.42 : 1, 0.5, 0);
+    }
+  }
+
   burst(pos: THREE.Vector3, count: number, warm = true) {
     const n = Math.max(1, Math.round(count * this.budget));
     for (let i = 0; i < n; i++) {

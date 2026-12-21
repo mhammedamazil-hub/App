@@ -3,6 +3,10 @@
 
 export type QualityLevel = "low" | "medium" | "high";
 
+/** Suit-up behaviour: "normal" pieces fly in and attach (Mark 42 style);
+ *  "nanotech" armour flows out of the chest reactor over the body (Mark 50). */
+export type AssemblyMode = "normal" | "nanotech";
+
 export interface QualityPreset {
   label: string;
   /** fraction of CSS pixels * devicePixelRatio used for the WebGL drawing buffer */
@@ -79,7 +83,7 @@ export interface AppConfig {
     helmetPinchHoldMs: number;
     helmetPinchCooldownMs: number;
   };
-  armour: { bulk: number; headBulk: number; hideBody: boolean };
+  armour: { bulk: number; headBulk: number; hideBody: boolean; assemblyMode: AssemblyMode };
   tracking: { holdMs: number; minVisibility: number };
   /**
    * MediaPipe detector confidence thresholds, exposed as runtime parameters
@@ -118,7 +122,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   // turning the armour into a balloon. `headBulk` is NOT a blind scale: the
   // helmet is fitted from the tracked ear span, and this is only the clearance
   // over that measured head size, so the shell can never float above the skull.
-  armour: { bulk: 1.12, headBulk: 1.12, hideBody: true },
+  armour: { bulk: 1.12, headBulk: 1.12, hideBody: true, assemblyMode: "normal" },
   tracking: { holdMs: 1200, minVisibility: 0.35 },
   vision: {
     poseDetectionConfidence: 0.5,

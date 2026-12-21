@@ -98,30 +98,33 @@ export const PIECE_RULES: Record<string, PieceRule> = {
 };
 
 /**
- * Classic Mark-style boot order: the reactor/chest ignite first, the shell
- * builds around the body, and the helmet/faceplate seal last. Times are launch
- * times in seconds; each piece still gets its own trajectory and easing.
+ * Mark 42 boot order (from the Iron Man 3 suit-up reference): Tony beckons
+ * and the GAUNTLETS slap on first, boots/legs follow, then pelvis/torso,
+ * the chest+reactor core, arms and shoulders, and finally the helmet shell
+ * with the faceplate sealing last. Times are launch times in seconds; each
+ * piece still gets its own trajectory and easing. (Nanotech mode ignores
+ * these times and orders by distance from the chest reactor instead.)
  */
 export const ASSEMBLY_SEQUENCE: [string[], number][] = [
-  [["chest"], 0.0],
-  [["arc_reactor"], 0.32],
-  [["back"], 0.52],
-  [["abdomen"], 0.76],
-  [["pelvis"], 0.98],
-  [["waist_L", "waist_R"], 1.18],
-  [["thigh_L", "thigh_R"], 1.4],
-  [["knee_L", "knee_R"], 1.64],
-  [["shin_L", "shin_R"], 1.86],
-  [["boot_L", "boot_R"], 2.08],
-  [["shoulder_L", "shoulder_R"], 2.32],
-  [["upperarm_L", "upperarm_R"], 2.54],
-  [["forearm_L", "forearm_R"], 2.76],
-  [["hand_L", "hand_R"], 2.98],
-  [["ribs_L", "ribs_R"], 3.18],
-  [["neck"], 3.38],
-  [["helmet_rear"], 3.58],
-  [["helmet"], 3.8],
-  [["faceplate"], 4.18],
+  [["hand_L", "hand_R"], 0.0],
+  [["boot_L", "boot_R"], 0.35],
+  [["shin_L", "shin_R"], 0.55],
+  [["knee_L", "knee_R"], 0.75],
+  [["thigh_L", "thigh_R"], 0.95],
+  [["pelvis"], 1.15],
+  [["waist_L", "waist_R"], 1.3],
+  [["abdomen"], 1.45],
+  [["ribs_L", "ribs_R"], 1.55],
+  [["chest"], 1.7],
+  [["arc_reactor"], 1.9],
+  [["forearm_L", "forearm_R"], 2.1],
+  [["upperarm_L", "upperarm_R"], 2.3],
+  [["shoulder_L", "shoulder_R"], 2.5],
+  [["back"], 2.7],
+  [["neck"], 2.95],
+  [["helmet_rear"], 3.15],
+  [["helmet"], 3.35],
+  [["faceplate"], 3.75],
 ];
 
 export interface ArmourMeta {
