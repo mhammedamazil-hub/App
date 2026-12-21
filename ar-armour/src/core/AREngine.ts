@@ -144,6 +144,9 @@ export class AREngine {
   private lastVideoTime = -1;
   private poseCount = 0;
   private handMark = 0;
+  private lastFullHandAt = 0;
+  private handRoiRes = 192;
+  private lastRoiAdj = 0;
   // Rolling inference-latency windows (ring buffers) for p95 HUD reporting:
   // means hide the spikes that make AR feel broken and the slow drift caused
   // by thermal throttling, percentiles do not.
@@ -349,7 +352,8 @@ export class AREngine {
       throw new EngineError("models", e instanceof VisionError ? e.message : `Tracking models failed to load: ${errText(e)}`);
     }
     this.metrics.delegate = this.vision.delegate;
-    this.vision.setHandRoiResolution(QUALITY_PRESETS[this.settings.quality].handRoiResolution);
+    this.handRoiRes = QUALITY_PRESETS[this.settings.quality].handRoiResolution;
+    this.vision.setHandRoiResolution(this.handRoiRes);
     onStatus("Compiling shaders…");
     for (const n of this.rig.pieceNames) this.rig.setPieceVisible(n, true);
     this.renderer.compile(this.scene, this.camera);
@@ -434,7 +438,8 @@ export class AREngine {
       this.adaptiveFactor = 1;
       this.poseFps = QUALITY_PRESETS[next.quality].poseFps;
       this.fx.budget = QUALITY_PRESETS[next.quality].particles;
-      this.vision.setHandRoiResolution(QUALITY_PRESETS[next.quality].handRoiResolution);
+      this.handRoiRes = QUALITY_PRESETS[next.quality].handRoiResolution;
+      this.vision.setHandRoiResolution(this.handRoiRes);
       this.resize(this.cssW, this.cssH);
     }
     if (next.hideBody !== this.vision.segmentation) {
@@ -464,6 +469,21 @@ export class AREngine {
     if (this.suit.state !== "ARMOURED") return false;
     this.gestures.debugCharge("R", performance.now());
     return true;
+  }
+
+  /** Keep the hand ROI canvas as small as measured latency allows. */
+  private adjustHandRoi(now: number) {
+    if (now - this.lastRoiAdj < 2000) return;
+    const presetRes = QUALITY_PRESETS[this.settings.quality].handRoiResolution;
+    if (this.metrics.handMs > 300 && this.handRoiRes > 144) {
+      this.handRoiRes -= 32;
+    } else if (this.metrics.handMs < 90 && this.handRoiRes < presetRes) {
+      this.handRoiRes += 32;
+    } else {
+      return;
+    }
+    this.lastRoiAdj = now;
+    this.vision.setHandRoiResolution(this.handRoiRes);
   }
 
   /** Manual helmet test, equivalent to a confirmed thumb/index pinch. */
@@ -523,14 +543,26 @@ export class AREngine {
         this.poseLatencyCount = Math.min(this.poseLatencyCount + 1, this.poseLatencies.length);
         this.metrics.poseMs95 = p95(this.poseLatencies, this.poseLatencyCount);
       } else if (fresh && this.settings.hands && this.poseCount - this.handMark >= preset.handEvery) {
-        // Small/distant hands get an upscaled wrist crop; nearby hands keep the
-        // cheaper full-frame path when it is already reliable.
-        const regions = tracker.getHandSearchRegions(now);
-        const n = this.vision.detectHands(video, regions);
+        // One wrist per pass, alternating to the stalest hand. A dual-hand
+        // pass (full frame + both crops) measured >1.1 s on the tablet and
+        // starved everything; ROI-only ticks are ~3x cheaper. The full
+        // frame runs only for (re)acquisition while a hand is stale.
+        const allRegions = tracker.getHandSearchRegions(now);
+        let regions = allRegions;
+        if (allRegions.length > 1) {
+          const pickL = tracker.hands.L.lastSeen <= tracker.hands.R.lastSeen;
+          const chosen = allRegions.filter((r) => r.side === (pickL ? "L" : "R"));
+          if (chosen.length > 0) regions = chosen;
+        }
+        const bothFresh = SIDES.every((s) => now - tracker.hands[s].lastSeen < 500);
+        const doFull = !bothFresh && now - this.lastFullHandAt > 700;
+        const n = this.vision.detectHands(video, regions, { fullFrame: doFull });
+        if (doFull) this.lastFullHandAt = now;
         this.lastVideoTime = vt;
         this.handMark = this.poseCount;
         inferred = true;
         tracker.updateHands(this.vision.handsOut, n, now);
+        this.adjustHandRoi(now);
         this.metrics.handMs = ema(this.metrics.handMs, this.vision.lastHandMs);
         this.handLatencies[this.handLatencyWrite % this.handLatencies.length] = this.vision.lastHandMs;
         this.handLatencyWrite++;
@@ -540,7 +572,7 @@ export class AREngine {
     } catch (e) {
       console.error("[engine] inference error", e);
     }
-    for (const s of SIDES) if (now - tracker.hands[s].lastSeen > 700) tracker.hands[s].valid = false;
+    for (const s of SIDES) if (now - tracker.hands[s].lastSeen > 1450) tracker.hands[s].valid = false;
 
     tracker.step(dt);
     if (!tracker.valid && this.wasValid) this.rig.resetContinuity();
@@ -556,7 +588,9 @@ export class AREngine {
       this.fx.burst(this.tmpP, 22, false);
     }
     // Each hand owns its charge and its own palm-normal shot direction.
-    if (tracker.valid) for (const side of ev.fires) this.fireRepulsor(side);
+    // No repulsor fire while turned away: the gesture would shoot a beam
+    // through the wearer's back from the camera's point of view.
+    if (tracker.valid && !tracker.backFacing) for (const side of ev.fires) this.fireRepulsor(side);
     this.suit.update(now);
     const st = this.suit.state;
     // Apply after SuitController, which resets piece offsets in stable states.

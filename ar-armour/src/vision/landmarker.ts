@@ -368,7 +368,11 @@ export class VisionPipeline {
    * The returned array contains candidates, not necessarily unique physical hands;
    * BodyTracker performs side-aware de-duplication.
    */
-  detectHands(video: HTMLVideoElement, regions: HandSearchRegion[] = []): number {
+  detectHands(
+    video: HTMLVideoElement,
+    regions: HandSearchRegion[] = [],
+    opts?: { fullFrame?: boolean },
+  ): number {
     this.handCount = 0;
     this.roiCount = 0;
     if (!this.hands || video.videoWidth === 0) return 0;
@@ -377,11 +381,15 @@ export class VisionPipeline {
     const vh = video.videoHeight;
 
     try {
-      const full = this.hands.detectForVideo(video, this.nextHandTimestamp());
-      const n = Math.min(2, full.landmarks.length);
-      for (let k = 0; k < n; k++) {
-        const out = this.handsOut[this.handCount];
-        if (this.writeLandmarks(full, k, out, undefined, vw, vh) && out.score > 0.2) this.handCount++;
+      // Full-frame inference is the expensive pass; callers skip it on
+      // ROI-refinement ticks and only run it for (re)acquisition.
+      if (opts?.fullFrame !== false) {
+        const full = this.hands.detectForVideo(video, this.nextHandTimestamp());
+        const n = Math.min(2, full.landmarks.length);
+        for (let k = 0; k < n; k++) {
+          const out = this.handsOut[this.handCount];
+          if (this.writeLandmarks(full, k, out, undefined, vw, vh) && out.score > 0.2) this.handCount++;
+        }
       }
 
       // Build at most two crop jobs. Pose-directed regions have priority;
