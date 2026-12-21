@@ -160,6 +160,67 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
   check("glass reactor cover keeps authored transparency",
     !!glassMat && glassMat.transparent && glassMat.opacity === 0,
     glassMat ? `opacity=${glassMat.opacity} transparent=${glassMat.transparent}` : "none");
+  // Winding repair: the converted GLB ships ~50% of triangles wound against
+  // their vertex normals, which made every piece DoubleSide with randomly
+  // inverted per-triangle lighting (the shattered, glitchy suit). After load
+  // every submesh must agree with its normals and shade DoubleSide-correct.
+  const windAgree = (g: THREE.BufferGeometry) => {
+    const posA = g.attributes.position as THREE.BufferAttribute;
+    const norA = g.attributes.normal as THREE.BufferAttribute | undefined;
+    if (!norA) return 0;
+    const ix = g.index;
+    const tris = ix ? ix.count / 3 : posA.count / 3;
+    const A = new THREE.Vector3(), B = new THREE.Vector3(), C = new THREE.Vector3();
+    const E1 = new THREE.Vector3(), E2 = new THREE.Vector3(), FN = new THREE.Vector3(), VN = new THREE.Vector3(), T2 = new THREE.Vector3();
+    let ag = 0;
+    let tot = 0;
+    for (let t = 0; t < tris; t++) {
+      const i0 = ix ? ix.getX(t * 3) : t * 3;
+      const i1 = ix ? ix.getX(t * 3 + 1) : t * 3 + 1;
+      const i2 = ix ? ix.getX(t * 3 + 2) : t * 3 + 2;
+      A.fromBufferAttribute(posA, i0); B.fromBufferAttribute(posA, i1); C.fromBufferAttribute(posA, i2);
+      E1.subVectors(B, A); E2.subVectors(C, A); FN.crossVectors(E1, E2);
+      VN.fromBufferAttribute(norA, i0); T2.fromBufferAttribute(norA, i1); VN.add(T2); T2.fromBufferAttribute(norA, i2); VN.add(T2);
+      if (FN.lengthSq() === 0) continue; // degenerate tri: renders nothing, cannot agree
+      tot++;
+      if (FN.dot(VN) > 0) ag++;
+    }
+    return tot ? ag / tot : 0;
+  };
+  let minWind = 1;
+  let minWindHelmet = 1;
+  let allDouble = true;
+  for (const piece of rig.pieces.values()) {
+    for (const m of piece.meshes) {
+      const ag = windAgree(m.geometry);
+      if (piece.name === "helmet") minWindHelmet = Math.min(minWindHelmet, ag);
+      else minWind = Math.min(minWind, ag);
+      if ((m.material as THREE.Material).side !== THREE.DoubleSide) allDouble = false;
+    }
+  }
+  check("triangle winding repaired to agree with normals", minWind > 0.99, `min=${minWind.toFixed(3)}`);
+  // Helmet submeshes are vertex-deformed at load (eyes pushed proud, gold hem
+  // stretched): face normals rotate vs authored vertex normals on a few
+  // triangles, but index winding is repaired and lighting uses vertex normals.
+  check("helmet winding intact after load-time deformation", minWindHelmet > 0.9, `min=${minWindHelmet.toFixed(3)}`);
+  check("all armour materials DoubleSide (open shells, real plate gaps)", allDouble);
+  // Head repairs: the decimated conversion buried the eye slits behind the
+  // gold faceplate and left a see-through slit at the mouth (red "teeth").
+  const bboxOf = (meshes: THREE.SkinnedMesh[], pred: (n: string) => boolean) => {
+    let mx = -Infinity, mnY = Infinity;
+    for (const m of meshes) {
+      if (!pred((m.material as THREE.Material)?.name ?? "")) continue;
+      m.geometry.computeBoundingBox();
+      mx = Math.max(mx, m.geometry.boundingBox!.max.z);
+      mnY = Math.min(mnY, m.geometry.boundingBox!.min.y);
+    }
+    return { mx, mnY };
+  };
+  const helmetMeshes = rig.pieces.get("helmet")!.meshes;
+  const eyeBB = bboxOf(helmetMeshes, (n) => /lights/i.test(n));
+  const goldBB = bboxOf(helmetMeshes, (n) => /gold/i.test(n));
+  check("eye slits sit proud of the gold faceplate", eyeBB.mx > goldBB.mx, `eyes z=${eyeBB.mx.toFixed(3)} gold z=${goldBB.mx.toFixed(3)}`);
+  check("gold faceplate hem extends over the mouth slit", goldBB.mnY < 1.6, `minY=${goldBB.mnY.toFixed(3)}`);
 
   const tracker = new BodyTracker(meta);
   const J = meta.joints;
