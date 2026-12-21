@@ -93,6 +93,8 @@ export class ArmourRig {
   readonly boneQ: THREE.Quaternion[];
   readonly rest: Record<string, THREE.Vector3> = {};
   readonly recoil: Record<Side, THREE.Vector3> = { L: new THREE.Vector3(), R: new THREE.Vector3() };
+  /** last update dt — limb twist/direction smoothing is rate-adaptive, not per-frame */
+  private rigDt = 1 / 60;
   bulk = 1.5;
   /** helmet clearance over the MEASURED head (1.12 = 12% larger than the skull) */
   headBulk = 1.12;
@@ -263,7 +265,7 @@ export class ArmourRig {
           mat.roughness = 0.25;
           piece.glows.push(mat);
         } else {
-          mat.envMapIntensity = 1.25;
+          mat.envMapIntensity = 1.0;
           mat.roughness = Math.min(mat.roughness, 0.55);
           mat.metalness = Math.max(mat.metalness, 0.7);
           mat.emissive = new THREE.Color(0, 0, 0);
@@ -702,12 +704,25 @@ export class ArmourRig {
       live.normalize();
     }
     const angle = this.tv.angleTo(live);
+    // Micro-jitter guard: a live direction within a hair of last frame's is
+    // sensor noise, not motion — hold it. Slow swings get a gentle pull
+    // toward the previous direction; fast swings pass through untouched.
+    if (this.hasPrev[i]) {
+      const da = this.prevDir[i].angleTo(live);
+      if (da < 0.0035) live.copy(this.prevDir[i]);
+      else if (da < 0.35) live.lerp(this.prevDir[i], Math.exp(-this.rigDt * 26) * 0.5).normalize();
+    }
     this.qa.setFromUnitVectors(this.tv, live).multiply(parentQ);
     if (!this.hasPrev[i]) {
       out.copy(this.qa);
     } else {
       this.qb.setFromUnitVectors(this.prevDir[i], live).multiply(this.prevQ[i]);
-      out.copy(this.qb).slerp(this.qa, angle < 2.4 ? 0.3 : 0);
+      // Rate-adaptive twist blend: near-colinear limbs (straight elbow) have
+      // an undefined twist axis — hold the previous twist instead of letting
+      // the gauntlet armour spin on noise. Normal motion converges in
+      // ~50 ms regardless of render rate.
+      const k = angle < 0.04 ? 0 : angle < 2.4 ? Math.min(0.65, Math.max(0.18, 1 - Math.exp(-this.rigDt * 20))) : 0;
+      out.copy(this.qb).slerp(this.qa, k);
     }
     this.prevDir[i].copy(live);
     this.prevQ[i].copy(out);
@@ -745,6 +760,7 @@ export class ArmourRig {
     const sb = t.bodyScale;
     const bulk = this.bulk;
     const B = BONE_INDEX;
+    this.rigDt = Math.max(dt, 1e-3);
     for (const side of SIDES) this.recoil[side].multiplyScalar(Math.exp(-dt * 8));
 
     // ---- torso ----

@@ -126,7 +126,9 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
   tracker.updatePose(frame, 16);
   for (let i = 0; i < 8; i++) tracker.step(1 / 60);
   check("tracker depth at synthetic 2.6 m", close(tracker.depth, 2.6, 0.15), `depth=${tracker.depth.toFixed(3)}`);
-  check("tracker locks onto synthetic person", tracker.valid && tracker.confidence > 0.5, `conf=${tracker.confidence.toFixed(2)} facing=${tracker.facing}`);
+  check("tracker locks onto synthetic person", tracker.valid && tracker.confidence > 0.25, `conf=${tracker.confidence.toFixed(2)} facing=${tracker.facing}`);
+  for (let i = 0; i < 50; i++) tracker.step(1 / 60);
+  check("confidence ramps to full under sustained tracking", tracker.confidence > 0.8, `conf=${tracker.confidence.toFixed(2)}`);
 
   const tracker2 = new BodyTracker(meta);
   tracker2.setCamera(640, 480, 66);
@@ -245,6 +247,22 @@ function syntheticFrame(tracker: BodyTrackerInstance, depthM: number, corruptWri
     DEFAULT_CONFIG.vision.poseDetectionConfidence > 0 &&
     DEFAULT_CONFIG.vision.handDetectionConfidence < DEFAULT_CONFIG.vision.poseDetectionConfidence,
     JSON.stringify(DEFAULT_CONFIG.vision));
+}
+
+{
+  const btSrc = readFileSync(path.join(here, "../src/tracking/bodyTracker.ts"), "utf8");
+  const rigSrc = readFileSync(path.join(here, "../src/rendering/armourRig.ts"), "utf8");
+  const engSrc = readFileSync(path.join(here, "../src/core/AREngine.ts"), "utf8");
+  check("render step extrapolates joints along target velocity (latency prediction)",
+    btSrc.includes("addScaledVector(vel, 0.06)"), "");
+  check("confidence has loss floor + slow attack (no integrity sawtooth)",
+    btSrc.includes("Math.max(0.35,") && btSrc.includes("? 4.0 : 1.15"), "");
+  check("limb visibility uses hysteresis latch",
+    btSrc.includes("limbShown") && btSrc.includes("this.minVis + 0.07"), "");
+  check("rig limb twist blend is rate-adaptive with colinear guard",
+    rigSrc.includes("rigDt") && rigSrc.includes("angle < 0.04"), "");
+  check("adaptive quality needs two slow checks + dynamic pose budget",
+    engSrc.includes("badChecks") && engSrc.includes("budgetFps"), "");
 }
 
 console.log(`\n${pass} passed, ${fail} failed`);

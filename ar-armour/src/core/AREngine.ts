@@ -158,6 +158,7 @@ export class AREngine {
   private poseEvents: number[] = [];
   private perfCheckAt = 0;
   private goodChecks = 0;
+  private badChecks = 0;
   private overlayCtx: CanvasRenderingContext2D | null;
   private time = 0;
   private wasValid = false;
@@ -750,18 +751,34 @@ export class AREngine {
       this.perfCheckAt = now;
       const target = preset.renderFps;
       if (this.fpsEma < target * 0.8 && this.adaptiveFactor > 0.55) {
-        this.adaptiveFactor = Math.max(0.55, this.adaptiveFactor - 0.12);
         this.goodChecks = 0;
-        this.resize(this.cssW, this.cssH);
-        if (this.vision.lastPoseMs > 45 && this.poseFps > 12) this.poseFps -= 2;
+        // Two consecutive slow checks before stepping down: a single 2 s
+        // hitch (GC pause, thermal spike) must not trigger a render-target
+        // resize — the resize itself stutters and the factor yo-yos.
+        if (++this.badChecks >= 2) {
+          this.badChecks = 0;
+          this.adaptiveFactor = Math.max(0.55, this.adaptiveFactor - 0.12);
+          this.resize(this.cssW, this.cssH);
+        }
       } else if (this.fpsEma > target * 0.93) {
+        this.badChecks = 0;
         if (++this.goodChecks >= 3 && this.adaptiveFactor < 1) {
           this.adaptiveFactor = Math.min(1, this.adaptiveFactor + 0.1);
           this.goodChecks = 0;
           this.resize(this.cssW, this.cssH);
         }
-        if (this.poseFps < preset.poseFps && this.vision.lastPoseMs < 30) this.poseFps += 1;
+      } else {
+        this.badChecks = 0;
       }
+      // Dynamic pose budget: pose inference runs on the main thread, so its
+      // rate must leave the renderer CPU headroom. Cap poseFps so inference
+      // occupies ~55% of the CPU budget (floor 8 Hz — below that the suit
+      // would step instead of glide), walking back up as latency allows.
+      // The tracker's velocity prediction covers the gaps between poses.
+      const poseMs = Math.max(this.vision.lastPoseMs, 1);
+      const budgetFps = Math.min(preset.poseFps, Math.max(8, Math.round(550 / poseMs)));
+      if (this.poseFps > budgetFps) this.poseFps = Math.max(budgetFps, this.poseFps - 1);
+      else if (this.poseFps < budgetFps) this.poseFps = Math.min(budgetFps, this.poseFps + 1);
     }
   };
 

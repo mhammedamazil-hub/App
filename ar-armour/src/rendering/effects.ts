@@ -295,7 +295,7 @@ export class EffectsSystem {
     }
     s.visible = true;
     s.position.copy(palm).addScaledVector(dir, 0.02);
-    const flick = 0.85 + 0.15 * Math.sin(this.time * 42 + (side === "L" ? 1.3 : 0)) + Math.random() * 0.08;
+    const flick = 0.9 + 0.07 * Math.sin(this.time * 42 + (side === "L" ? 1.3 : 0)) + 0.03 * Math.sin(this.time * 17.3 + (side === "L" ? 0.7 : 2.1));
     const size = (0.07 + 0.34 * progress * progress) * flick;
     s.scale.set(size, size, 1);
     const mat = s.material as THREE.SpriteMaterial;
