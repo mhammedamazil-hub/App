@@ -3,6 +3,12 @@
 // three.js ArmourRig from the main app. If the C++ module fails to load, a
 // compact JS fallback smoother keeps the 3D alive.
 //
+// Startup is staged and fault-tolerant (the first version of this shell hung
+// forever on "Starting camera…" whenever any single await stalled): the
+// camera preview starts immediately, every heavy step runs under a timeout
+// with GPU->CPU (and local->CDN) fallbacks, and progress is shown on the
+// loader overlay step by step.
+//
 // Frame convention (matches the shipped TS tracker): landmarks are RAW
 // camera-normalised (unmirrored); person's left = large image-x = rig +X;
 // display is mirrored (bg canvas drawn flipped, GL canvas CSS scaleX(-1)).
@@ -23,6 +29,7 @@ const HAND_URL =
   "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task";
 const SEG_URL =
   "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/1/selfie_segmenter.tflite";
+const WASM_CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.5.0/wasm";
 
 const FALLBACK_JOINTS = [
   "hips", "spine", "chest", "neck", "head", "headTop",
@@ -32,15 +39,43 @@ const FALLBACK_JOINTS = [
   "hip_R", "knee_R", "ankle_R", "toe_R",
 ];
 
+// ------------------------------------------------------------------ UI refs
 const $ = (id: string) => document.getElementById(id)!;
-const hud = $("hud");
-const errBox = $("err");
-const faceBoxEl = $("faceBox");
-function fail(msg: string) {
-  errBox.style.display = "block";
-  errBox.textContent = msg;
-  console.error(msg);
+const el = {
+  loader: $("loader"), loadStep: $("loadStep"), loadFill: $("loadFill"),
+  errPanel: $("errPanel"), errTitle: $("errTitle"), errMsg: $("errMsg"),
+  toast: $("toast"), faceBox: $("faceBox"),
+  trkState: $("trkState"), trkBarFill: $("trkBarFill"), trkEngine: $("trkEngine"),
+  trkHead: $("trkHead"), trkDepth: $("trkDepth"), trkHands: $("trkHands"),
+  trkFingers: $("trkFingers"), trkFace: $("trkFace"),
+  suitName: $("suitName"), suitSub: $("suitSub"),
+  fpsBig: $("fpsBig"), perfEngine: $("perfEngine"), perfFace: $("perfFace"),
+  perfCam: $("perfCam"), perfRes: $("perfRes"),
+  ringWrap: $("ringWrap"), ringFg: $("ringFg") as unknown as SVGCircleElement,
+  hint: $("hintPill"),
+  assembleBtn: $("assembleBtn") as HTMLButtonElement,
+  eraseBtn: $("eraseBtn") as HTMLButtonElement,
+  flipBtn: $("flipBtn") as HTMLButtonElement,
+};
+
+function fail(title: string, msg: string) {
+  el.errTitle.textContent = title;
+  el.errMsg.textContent = msg;
+  el.errPanel.classList.remove("hidden");
+  console.error(title, msg);
 }
+$("retryBtn").onclick = () => location.reload();
+$("dismissBtn").onclick = () => el.errPanel.classList.add("hidden");
+
+let toastTimer = 0;
+function warn(msg: string) {
+  el.toast.textContent = msg;
+  el.toast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => el.toast.classList.add("hidden"), 4500);
+  console.warn(msg);
+}
+
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 // Embind vectors differ across versions (size()/get() vs length/[]); read either way.
 const vals = (v: any): number[] => {
@@ -51,6 +86,43 @@ const vals = (v: any): number[] => {
 };
 const safeAngle = (a: THREE.Vector3, b: THREE.Vector3) =>
   a.lengthSq() < 1e-12 || b.lengthSq() < 1e-12 ? 0 : a.angleTo(b);
+
+// ------------------------------------------------------------ async helpers
+function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<T>((_, rej) =>
+      setTimeout(() => rej(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms),
+    ),
+  ]);
+}
+
+async function waitVideoReady(video: HTMLVideoElement, ms = 6000) {
+  const t0 = performance.now();
+  while (video.readyState < 2 || !video.videoWidth) {
+    if (performance.now() - t0 > ms) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+}
+
+// Loader step list (camera -> model -> ai -> cpp).
+const STEPS = ["camera", "model", "ai", "cpp"];
+function setStep(key: string, text: string) {
+  el.loadStep.textContent = text;
+  const idx = STEPS.indexOf(key);
+  el.loadFill.style.width = `${Math.round(((idx + 1) / STEPS.length) * 100)}%`;
+  for (const k of STEPS) {
+    const li = document.querySelector(`#stepList li[data-step="${k}"]`);
+    if (!li) continue;
+    const i = STEPS.indexOf(k);
+    li.classList.toggle("done", i < idx);
+    li.classList.toggle("active", i === idx);
+  }
+}
+function doneStep(key: string) {
+  document.querySelector(`#stepList li[data-step="${key}"]`)?.classList.add("done");
+  document.querySelector(`#stepList li[data-step="${key}"]`)?.classList.remove("active");
+}
 
 // ------------------------------------------------------------------ C++ bridge
 type CppApi = any;
@@ -140,6 +212,7 @@ class FallbackTracker {
       bodyScale: clamp(dist("shoulder_L", "shoulder_R") / 0.42, 0.5, 1.8),
       depth: this.depth,
       headQ: new THREE.Quaternion(),
+      headYawDeg: 0, headPitchDeg: 0, headRollDeg: 0,
       headSpanM: 0.155, headSpanValid: false, valid: true, confidence: 0.8,
     };
   }
@@ -175,17 +248,133 @@ class FallbackTracker {
 // ------------------------------------------------------------------ main
 async function main() {
   const video = document.createElement("video");
+  video.muted = true;
   video.playsInline = true;
-  const stream = await navigator.mediaDevices.getUserMedia({
-    video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
-    audio: false,
-  });
-  video.srcObject = stream;
-  await video.play();
-  const vw = video.videoWidth || 1280;
-  const vh = video.videoHeight || 720;
+  video.autoplay = true;
+  video.style.display = "none";
+  document.body.appendChild(video);
 
-  const meta = (await (await fetch("./armour/armour_meta.json")).json()) as ArmourMeta;
+  const bg = $("bg") as HTMLCanvasElement;
+  const bgx = bg.getContext("2d")!;
+
+  let vw = 1280, vh = 720;
+  let facingMode: "user" | "environment" = "user";
+  let stream: MediaStream | null = null;
+  let meta: ArmourMeta | null = null;
+
+  const drawBgCover = () => {
+    const dpr = Math.min(devicePixelRatio || 1, 1.5);
+    const W = Math.max(2, Math.round(innerWidth * dpr));
+    const H = Math.max(2, Math.round(innerHeight * dpr));
+    if (bg.width !== W || bg.height !== H) { bg.width = W; bg.height = H; }
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      const s = Math.max(W / video.videoWidth, H / video.videoHeight);
+      const dw = video.videoWidth * s, dh = video.videoHeight * s;
+      bgx.clearRect(0, 0, W, H);
+      bgx.save();
+      bgx.translate(W, 0);
+      bgx.scale(-1, 1);
+      bgx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh);
+      bgx.restore();
+    }
+  };
+
+  async function openCamera(rebuildCpp: boolean) {
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = await withTimeout(
+      navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode },
+        audio: false,
+      }),
+      20000, "Camera access",
+    );
+    video.srcObject = stream;
+    await video.play().catch(() => undefined);
+    await waitVideoReady(video);
+    const nw = video.videoWidth || vw, nh = video.videoHeight || vh;
+    if (rebuildCpp && cppOk && meta && (nw !== vw || nh !== vh)) {
+      try { await withTimeout(loadCpp(meta, nw, nh), 20000, "C++ engine"); }
+      catch (e) { console.warn("C++ tracker rebuild failed:", e); }
+    }
+    vw = nw; vh = nh;
+  }
+
+  // 1) Camera first, with an instant live preview behind the loader.
+  setStep("camera", "Requesting camera access…");
+  await openCamera(false);
+  doneStep("camera");
+
+  let trackingReady = false;
+  const preview = () => {
+    if (trackingReady) return;
+    drawBgCover();
+    requestAnimationFrame(preview);
+  };
+  requestAnimationFrame(preview);
+
+  // 2) Parallel loads: armour metadata/GLB, vision runtime, AI models, C++.
+  setStep("model", "Loading armour model…");
+  const metaP = withTimeout(
+    fetch("./armour/armour_meta.json").then((r) => {
+      if (!r.ok) throw new Error(`armour_meta.json HTTP ${r.status}`);
+      return r.json();
+    }) as Promise<ArmourMeta>,
+    30000, "Armour metadata",
+  );
+  const visionP = (async () => {
+    try {
+      return await withTimeout(FilesetResolver.forVisionTasks("./mediapipe/wasm"), 40000, "Vision runtime");
+    } catch (e) {
+      warn("Local vision runtime failed — trying CDN…");
+      return withTimeout(FilesetResolver.forVisionTasks(WASM_CDN), 40000, "Vision runtime (CDN)");
+    }
+  })();
+  visionP.catch(() => { /* awaited below */ });
+
+  type Vision = Awaited<typeof visionP>;
+  const mkPose = (v: Vision, d: "GPU" | "CPU") =>
+    PoseLandmarker.createFromOptions(v, {
+      baseOptions: { modelAssetPath: POSE_URL, delegate: d },
+      runningMode: "VIDEO", numPoses: 1,
+      minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+  const mkHands = (v: Vision, d: "GPU" | "CPU") =>
+    HandLandmarker.createFromOptions(v, {
+      baseOptions: { modelAssetPath: HAND_URL, delegate: d },
+      runningMode: "VIDEO", numHands: 2,
+      minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+    });
+  const mkSeg = (v: Vision, d: "GPU" | "CPU") =>
+    ImageSegmenter.createFromOptions(v, {
+      baseOptions: { modelAssetPath: SEG_URL, delegate: d },
+      runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false,
+    });
+  async function createLandmarker<T>(
+    mk: (d: "GPU" | "CPU") => Promise<T>, label: string, gpuMs = 15000, cpuMs = 45000,
+  ): Promise<T> {
+    try {
+      return await withTimeout(mk("GPU"), gpuMs, `${label} (GPU)`);
+    } catch (e) {
+      console.warn(`${label} GPU failed/timed out, trying CPU:`, e);
+      return withTimeout(mk("CPU"), cpuMs, `${label} (CPU)`);
+    }
+  }
+  const poseP = visionP.then((v) => createLandmarker((d) => mkPose(v, d), "Pose tracker"));
+  poseP.catch(() => { /* awaited below */ });
+  const handsP = visionP
+    .then((v) => createLandmarker((d) => mkHands(v, d), "Hand tracker", 12000, 30000))
+    .catch((e) => { console.warn("Hand tracker unavailable:", e); return null; });
+  const segP = visionP.then(async (v) => {
+    try { return await withTimeout(mkSeg(v, "GPU"), 10000, "Segmenter (GPU)"); }
+    catch { /* fall through */ }
+    try { return await withTimeout(mkSeg(v, "CPU"), 20000, "Segmenter (CPU)"); }
+    catch { return null; }
+  });
+  segP.catch(() => { /* awaited below */ });
+
+  meta = await metaP;
+  const cppP = loadCpp(meta, vw, vh);
+  cppP.catch(() => { /* awaited below */ });
 
   // Three scene (transparent over the 2D video/erase canvas).
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -209,12 +398,6 @@ async function main() {
   rim.position.set(-2.5, 2, -3);
   scene.add(rim);
 
-  const rig = new ArmourRig();
-  rig.bulk = 1.12;
-  await rig.load("./armour/mark85_parts.glb", meta);
-  rig.setAssembledMerged(false);
-  scene.add(rig.group);
-
   const resize = () => {
     const w = innerWidth, h = innerHeight;
     renderer.setSize(w, h, false);
@@ -224,47 +407,40 @@ async function main() {
   addEventListener("resize", resize);
   resize();
 
-  // MediaPipe tasks.
-  const vision = await FilesetResolver.forVisionTasks("./mediapipe/wasm");
-  const mkPose = (delegate: "GPU" | "CPU") =>
-    PoseLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: POSE_URL, delegate },
-      runningMode: "VIDEO", numPoses: 1,
-      minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5,
-    });
-  let pose: PoseLandmarker;
-  try { pose = await mkPose("GPU"); } catch { pose = await mkPose("CPU"); }
-  const mkHands = (delegate: "GPU" | "CPU") =>
-    HandLandmarker.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: HAND_URL, delegate },
-      runningMode: "VIDEO", numHands: 2,
-      minHandDetectionConfidence: 0.5, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
-    });
-  let handsMp: HandLandmarker;
-  try { handsMp = await mkHands("GPU"); } catch { handsMp = await mkHands("CPU"); }
-  let segmenter: ImageSegmenter | null = null;
-  try {
-    segmenter = await ImageSegmenter.createFromOptions(vision, {
-      baseOptions: { modelAssetPath: SEG_URL, delegate: "GPU" },
-      runningMode: "VIDEO", outputConfidenceMasks: true, outputCategoryMask: false,
-    });
-  } catch { segmenter = null; }
+  const rig = new ArmourRig();
+  rig.bulk = 1.12;
+  await withTimeout(rig.load("./armour/mark85_parts.glb", meta), 60000, "Armour model");
+  rig.setAssembledMerged(false);
+  scene.add(rig.group);
+  doneStep("model");
 
-  // C++ module (optional but preferred).
+  // 3) AI trackers (started in parallel above).
+  setStep("ai", "Loading pose tracker…");
+  const pose: PoseLandmarker = await poseP;
+  setStep("ai", "Loading hand tracker…");
+  const handsMp: HandLandmarker | null = await handsP;
+  if (!handsMp) warn("Hand tracker unavailable — suit toggle by button still works.");
+  setStep("ai", "Loading segmenter (optional)…");
+  const segmenter: ImageSegmenter | null = await segP;
+  doneStep("ai");
+
+  // 4) C++ engine (started right after metadata arrived).
+  setStep("cpp", "Starting C++ engine (OpenCV)…");
   let cppOk = false;
   let cppVersion = "";
   try {
-    cppVersion = await loadCpp(meta, vw, vh);
+    cppVersion = await withTimeout(cppP, 25000, "C++ engine");
     cppOk = true;
   } catch (e) {
     console.warn("C++ module unavailable, JS fallback:", e);
+    warn("C++ engine could not load — JS fallback tracker active.");
   }
+  doneStep("cpp");
   const fallback = new FallbackTracker();
+  el.suitSub.textContent = cppOk ? `C++ WASM ENGINE · ${cppVersion}` : "JS FALLBACK ENGINE";
 
-  // 2D background/erase canvas.
-  const bg = $("bg") as HTMLCanvasElement;
-  const bgx = bg.getContext("2d")!;
-  const cvOff = document.createElement("canvas"); // 640px frame for OpenCV
+  // 2D OpenCV frame + erase-mask scratch canvases.
+  const cvOff = document.createElement("canvas");
   const cvx = cvOff.getContext("2d", { willReadFrequently: true })!;
   const maskCanvas = document.createElement("canvas");
   const maskx = maskCanvas.getContext("2d")!;
@@ -278,27 +454,95 @@ async function main() {
   let frameNo = 0;
   let fpsAcc = 0, fpsN = 0, fpsShown = 0, hudAt = 0;
   let segTs = 0;
+  let frameErrAt = 0;
+  const RING_C = 2 * Math.PI * 40;
+  el.ringFg.style.strokeDasharray = String(RING_C);
+  el.ringFg.style.strokeDashoffset = String(RING_C);
 
-  const assembleBtn = $("assembleBtn") as HTMLButtonElement;
-  const eraseBtn = $("eraseBtn") as HTMLButtonElement;
+  // Latest HUD state, filled by the tracking branch each frame.
+  const hudState = {
+    confidence: 0, yaw: 0, pitch: 0, roll: 0, depth: 0, face: false,
+    L: { valid: false, curl: 0, ext: [true, true, true, true, true] as boolean[] },
+    R: { valid: false, curl: 0, ext: [true, true, true, true, true] as boolean[] },
+  };
+
   const setAssembled = (v: boolean) => {
     assembled = v;
     rig.setAssembledMerged(v);
-    assembleBtn.classList.toggle("on", v);
-    assembleBtn.textContent = v ? "✊ Detach" : "✊ Suit up";
+    el.assembleBtn.classList.toggle("on", v);
+    el.assembleBtn.textContent = v ? "⬇ REMOVE ARMOUR" : "⬆ SUIT UP";
+    el.suitName.textContent = v ? "ARMOURED" : "UNARMOURED";
+    el.suitName.classList.toggle("armoured", v);
   };
-  assembleBtn.onclick = () => setAssembled(!assembled);
-  eraseBtn.onclick = () => {
+  el.suitName.textContent = "UNARMOURED";
+  el.assembleBtn.onclick = () => setAssembled(!assembled);
+  el.eraseBtn.onclick = () => {
     eraseOn = !eraseOn;
-    eraseBtn.classList.toggle("on", eraseOn);
-    if (!segmenter) fail("Erase needs the segmenter model (load failed) — tracking continues.");
+    el.eraseBtn.classList.toggle("on", eraseOn);
+    if (eraseOn && !segmenter) warn("Erase needs the segmenter model (load failed) — tracking continues.");
   };
+  let flipping = false;
+  el.flipBtn.onclick = async () => {
+    if (flipping) return;
+    flipping = true;
+    const prev = facingMode;
+    facingMode = facingMode === "user" ? "environment" : "user";
+    el.flipBtn.textContent = "🔄 SWITCHING…";
+    try {
+      await openCamera(true);
+      warn("Camera switched.");
+    } catch (e) {
+      facingMode = prev;
+      warn(`Camera switch failed: ${(e as any)?.message ?? e}`);
+    }
+    el.flipBtn.textContent = "🔄 FLIP CAMERA";
+    flipping = false;
+  };
+  $("helpBtn").onclick = () => $("helpPanel").classList.toggle("hidden");
+  $("helpClose").onclick = () => $("helpPanel").classList.add("hidden");
 
-  const focalPx = (vh / 2) / Math.tan(1.047 / 2);
   const liftPoint = (p: { x: number; y: number }, depth: number, wz = 0) => {
+    const focalPx = (vh / 2) / Math.tan(1.047 / 2); // recomputed: vw/vh change on camera flip
     const d = Math.max(0.25, depth + wz);
     return new THREE.Vector3((p.x - 0.5) * (vw / focalPx) * d, (0.5 - p.y) * (vh / focalPx) * d, -wz);
   };
+
+  function updateHud(dt: number, tracking: boolean) {
+    fpsAcc += dt; fpsN++;
+    const now = performance.now();
+    if (now - hudAt <= 300) return;
+    fpsShown = fpsN > 0 ? Math.round(fpsN / Math.max(fpsAcc, 1e-3)) : 0;
+    fpsAcc = 0; fpsN = 0; hudAt = now;
+
+    el.fpsBig.innerHTML = `${fpsShown}<small>FPS</small>`;
+    el.trkState.textContent = tracking ? "LOCKED" : "SEARCHING";
+    el.trkState.classList.toggle("locked", tracking);
+    el.trkBarFill.style.width = `${Math.round(clamp(hudState.confidence, 0, 1) * 100)}%`;
+    const eng = cppOk ? "C++ WASM" : "JS FALLBACK";
+    el.trkEngine.textContent = eng;
+    el.perfEngine.textContent = eng;
+    el.trkHead.textContent = tracking
+      ? `${Math.round(hudState.yaw)}° / ${Math.round(hudState.pitch)}° / ${Math.round(hudState.roll)}°`
+      : "—";
+    el.trkDepth.textContent = tracking ? `${hudState.depth.toFixed(2)} m` : "—";
+    const dot = (on: boolean, fist: boolean) =>
+      `<span class="dot ${on ? (fist ? "warn" : "on") : ""}"></span>`;
+    el.trkHands.innerHTML =
+      `${dot(hudState.L.valid, hudState.L.curl > 0.78)}<span class="hlabel">L${hudState.L.valid && hudState.L.curl > 0.78 ? " ✊" : ""}</span>` +
+      `${dot(hudState.R.valid, hudState.R.curl > 0.78)}<span class="hlabel">R${hudState.R.valid && hudState.R.curl > 0.78 ? " ✊" : ""}</span>`;
+    const fd = (flags: boolean[], on: boolean) =>
+      `<span class="fgroup">${flags.map((f) => `<span class="fdot ${on && f ? "on" : ""}"></span>`).join("")}</span>`;
+    el.trkFingers.innerHTML = fd(hudState.L.ext, hudState.L.valid) + fd(hudState.R.ext, hudState.R.valid);
+    el.trkFace.textContent = hudState.face ? "FOUND" : "—";
+    el.perfFace.textContent = hudState.face ? "FOUND" : "—";
+    el.perfCam.textContent = `${vw}×${vh}`;
+    el.perfRes.textContent = `${renderer.domElement.width}×${renderer.domElement.height}`;
+    el.hint.textContent = tracking
+      ? assembled
+        ? "HOLD ✊ FIST TO DETACH · ERASE ME = DIGITAL DOUBLE"
+        : "RAISE ONE HAND + ✊ CLOSE FIST TO SUMMON — OR TAP SUIT UP"
+      : "STEP BACK — FULL BODY IN VIEW (≈2–3 m)";
+  }
 
   function loop() {
     requestAnimationFrame(loop);
@@ -306,23 +550,28 @@ async function main() {
     const dt = clamp((now - lastTs) / 1000 || 1 / 60, 0.001, 0.25);
     lastTs = now;
     frameNo++;
-
-    // --- background canvas: mirrored video, optionally person-erased ---
-    if (bg.width !== Math.min(960, vw)) {
-      bg.width = Math.min(960, vw);
-      bg.height = Math.round((bg.width * vh) / vw);
+    try {
+      frame(now, dt);
+    } catch (e) {
+      console.error(e);
+      if (now - frameErrAt > 5000) {
+        frameErrAt = now;
+        warn(`Runtime hiccup: ${(e as any)?.message ?? e}`);
+      }
+      updateHud(dt, false);
     }
-    bgx.save();
-    bgx.clearRect(0, 0, bg.width, bg.height);
-    bgx.translate(bg.width, 0);
-    bgx.scale(-1, 1);
-    bgx.drawImage(video, 0, 0, bg.width, bg.height);
+  }
+
+  function frame(now: number, dt: number) {
+    // --- background canvas: mirrored video (cover), optionally person-erased ---
+    drawBgCover();
     if (eraseOn && haveMask) {
+      bgx.save();
       bgx.globalCompositeOperation = "destination-in";
       bgx.drawImage(maskCanvas, 0, 0, bg.width, bg.height);
       bgx.globalCompositeOperation = "source-over";
+      bgx.restore();
     }
-    bgx.restore();
 
     const ts = Math.max(now, (loop as any)._lastDetectTs ? (loop as any)._lastDetectTs + 1 : now);
     (loop as any)._lastDetectTs = ts;
@@ -336,17 +585,19 @@ async function main() {
     } catch { /* keep last pose */ }
     let handLms: Record<"L" | "R", any[] | undefined> = { L: undefined, R: undefined };
     let handWorlds: Record<"L" | "R", any[] | undefined> = { L: undefined, R: undefined };
-    try {
-      const hr = handsMp.detectForVideo(video, ts);
-      (hr.landmarks ?? []).forEach((lm: any, i: number) => {
-        const name = hr.handedness?.[i]?.[0]?.categoryName as string | undefined;
-        const side = name === "Left" ? "L" : name === "Right" ? "R" : undefined;
-        if (side) {
-          handLms[side] = lm;
-          handWorlds[side] = hr.worldLandmarks?.[i];
-        }
-      });
-    } catch { /* no hands this frame */ }
+    if (handsMp) {
+      try {
+        const hr = handsMp.detectForVideo(video, ts);
+        (hr.landmarks ?? []).forEach((lm: any, i: number) => {
+          const name = hr.handedness?.[i]?.[0]?.categoryName as string | undefined;
+          const side = name === "Left" ? "L" : name === "Right" ? "R" : undefined;
+          if (side) {
+            handLms[side] = lm;
+            handWorlds[side] = hr.worldLandmarks?.[i];
+          }
+        });
+      } catch { /* no hands this frame */ }
+    }
 
     // --- segmenter (erase mode, every 2nd frame) ---
     if (eraseOn && segmenter && frameNo % 2 === 0) {
@@ -374,8 +625,10 @@ async function main() {
     }
 
     if (!poseLm) {
+      hudState.confidence = 0;
+      hudState.L.valid = hudState.R.valid = false;
       renderer.render(scene, camera);
-      updateHud(dt, false, false);
+      updateHud(dt, false);
       return;
     }
 
@@ -406,6 +659,8 @@ async function main() {
     };
     const hfL = handFrame("L");
     const hfR = handFrame("R");
+    hudState.L = { valid: hfL.valid, curl: hfL.curl, ext: hfL.fingerExtended };
+    hudState.R = { valid: hfR.valid, curl: hfR.curl, ext: hfR.fingerExtended };
 
     let joints: Record<string, THREE.Vector3>;
     let lengths: any, bodyScale: number, depth: number;
@@ -427,12 +682,19 @@ async function main() {
       headQ = new THREE.Quaternion(q[0], q[1], q[2], q[3]);
       headSpanM = f.headSpanM;
       headSpanValid = f.headSpanValid;
+      hudState.confidence = typeof f.confidence === "number" ? f.confidence : 0;
+      hudState.yaw = f.headYawDeg ?? 0;
+      hudState.pitch = f.headPitchDeg ?? 0;
+      hudState.roll = f.headRollDeg ?? 0;
       f.delete?.();
     } else {
       const r = fallback.pose(poseLm, poseWorld, vw, vh, dt);
       joints = r.joints; lengths = r.lengths; bodyScale = r.bodyScale;
       depth = r.depth; headQ = r.headQ; headSpanM = r.headSpanM; headSpanValid = r.headSpanValid;
+      hudState.confidence = visFlat.reduce((a, b) => a + b, 0) / Math.max(1, visFlat.length);
+      hudState.yaw = r.headYawDeg; hudState.pitch = r.headPitchDeg; hudState.roll = r.headRollDeg;
     }
+    hudState.depth = depth;
 
     // Knuckles + palm frames from hand landmarks (rig space lift).
     const palm = (side: "L" | "R", hf: any) => {
@@ -460,7 +722,6 @@ async function main() {
     };
 
     // --- OpenCV face detect (C++) every 3rd frame: overlay + head assist ---
-    let faceFound = false;
     if (cppOk && cppCv && frameNo % 3 === 0) {
       const tw = 640;
       const th = Math.max(2, Math.round((tw * vh) / vw));
@@ -468,13 +729,13 @@ async function main() {
       cvx.drawImage(video, 0, 0, tw, th);
       const img = cvx.getImageData(0, 0, tw, th);
       const fb = cppCv.processFrame(new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength), tw, th);
-      faceFound = fb.found;
+      hudState.face = !!fb.found;
       if (fb.found) {
-        faceBoxEl.style.display = "block";
-        faceBoxEl.style.left = `${(1 - fb.x - fb.w) * 100}%`;
-        faceBoxEl.style.top = `${fb.y * 100}%`;
-        faceBoxEl.style.width = `${fb.w * 100}%`;
-        faceBoxEl.style.height = `${fb.h * 100}%`;
+        el.faceBox.style.display = "block";
+        el.faceBox.style.left = `${(1 - fb.x - fb.w) * 100}%`;
+        el.faceBox.style.top = `${fb.y * 100}%`;
+        el.faceBox.style.width = `${fb.w * 100}%`;
+        el.faceBox.style.height = `${fb.h * 100}%`;
         const earVis = Math.min(poseLm[7].visibility ?? 1, poseLm[8].visibility ?? 1);
         if (earVis < 0.35) {
           // fb coords are raw-camera normalised, same space liftPoint expects.
@@ -482,7 +743,7 @@ async function main() {
           joints.head.lerp(new THREE.Vector3(c.x, joints.head.y, joints.head.z), 0.5);
         }
       } else {
-        faceBoxEl.style.display = "none";
+        el.faceBox.style.display = "none";
       }
     }
 
@@ -492,42 +753,42 @@ async function main() {
       valid: true,
     };
 
-    // Fist-hold assemble toggle.
+    // Fist-hold assemble toggle (+ progress ring).
     const fist = (hfL.valid && hfL.curl > 0.78) || (hfR.valid && hfR.curl > 0.78);
     if (fist && now > fistLockUntil) {
       if (!fistSince) fistSince = now;
+      const prog = clamp((now - fistSince) / 600, 0, 1);
+      el.ringWrap.classList.remove("hidden");
+      el.ringFg.style.strokeDashoffset = String(RING_C * (1 - prog));
       if (now - fistSince > 600) {
         setAssembled(!assembled);
         fistSince = 0;
         fistLockUntil = now + 1500;
+        el.ringWrap.classList.add("hidden");
       }
     } else {
       fistSince = 0;
+      el.ringWrap.classList.add("hidden");
     }
 
     rig.update(fakeTracker, dt);
     rig.updateFingerArticulation(fakeTracker, assembled);
     renderer.render(scene, camera);
-    updateHud(dt, true, faceFound);
+    updateHud(dt, true);
   }
 
-  function updateHud(dt: number, tracking: boolean, face: boolean) {
-    fpsAcc += dt; fpsN++;
-    const now = performance.now();
-    if (now - hudAt > 300) {
-      fpsShown = fpsN > 0 ? Math.round(fpsN / Math.max(fpsAcc, 1e-3)) : 0;
-      fpsAcc = 0; fpsN = 0; hudAt = now;
-      hud.innerHTML =
-        `<b>IRON MAN AR — C++ edition</b><br>` +
-        `Engine: ${cppOk ? `<b>C++ WASM</b> (${cppVersion})` : `<b>JS fallback</b> (wasm missing)`}<br>` +
-        `Tracking: ${tracking ? "locked" : "searching…"} · OpenCV face: ${face ? "found" : "—"}<br>` +
-        `FPS ${fpsShown} · ${assembled ? "SUIT ON" : "suit off"} · ✊ hold fist to suit up`;
-    }
-  }
-
+  // Go live: loader fades, tracking loop takes over from the preview.
+  trackingReady = true;
+  el.loadFill.style.width = "100%";
+  el.loader.classList.add("gone");
+  setTimeout(() => { el.loader.style.display = "none"; }, 700);
   loop();
 }
 
 main().catch((e) => {
-  fail(`Failed to start: ${e?.message ?? e}. Needs camera permission + HTTPS (or localhost).`);
+  const name = (e as any)?.name as string | undefined;
+  const msg = name === "NotAllowedError" || name === "PermissionDeniedError"
+    ? "Camera permission was denied. Tap the camera icon in the browser address bar, allow access, then RETRY."
+    : `${e?.message ?? e} — if this is a network timeout, check your connection and RETRY.`;
+  fail(name === "NotAllowedError" ? "CAMERA PERMISSION NEEDED" : "STARTUP FAILED", msg);
 });
