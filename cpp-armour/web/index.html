@@ -3,48 +3,290 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<title>IRON MAN AR — C++ edition (OpenCV + MediaPipe)</title>
+<title>IRON MAN AR — C++ Edition (OpenCV + MediaPipe)</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #101114; overflow: hidden; font-family: system-ui, sans-serif; }
-  #bg, #gl { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-  #gl { transform: scaleX(-1); } /* mirrored selfie display, matches bg canvas */
-  #hud {
-    position: absolute; top: max(10px, env(safe-area-inset-top)); left: 10px; z-index: 5;
-    color: #dfe7ef; font-size: 13px; line-height: 1.5; pointer-events: none;
-    background: rgba(10,12,16,.55); padding: 8px 11px; border-radius: 10px; max-width: 78vw;
+  :root {
+    --cy: #7fe3ff;
+    --cy-dim: rgba(127, 227, 255, 0.16);
+    --red: #ff5b74;
+    --amber: #ffd479;
   }
-  #hud b { color: #ffd27a; }
-  #bar {
-    position: absolute; left: 0; right: 0; bottom: max(12px, env(safe-area-inset-bottom)); z-index: 5;
-    display: flex; gap: 10px; justify-content: center;
+  html, body {
+    margin: 0; height: 100%; background: #000; overflow: hidden;
+    overscroll-behavior: none; touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+    font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    color: #e8f6ff; font-size: 11px; letter-spacing: 0.08em;
   }
-  #bar button {
-    pointer-events: auto; font-size: 15px; padding: 10px 18px; border-radius: 999px;
-    border: 1px solid rgba(255,255,255,.25); background: rgba(16,20,28,.72); color: #eef3fa;
+  #bg { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 0; background: #05070a; }
+  #gl { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; transform: scaleX(-1); } /* mirrored selfie display */
+  .hidden { display: none !important; }
+
+  /* ---- shared HUD kit (ported from the main app's globals.css) ---- */
+  .hud-panel {
+    background: linear-gradient(180deg, rgba(8, 14, 20, 0.62), rgba(4, 8, 12, 0.5));
+    border: 1px solid var(--cy-dim);
+    border-radius: 8px;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    box-shadow: inset 0 0 0 1px rgba(255,255,255,0.02), 0 6px 24px rgba(0,0,0,0.35);
   }
-  #bar button.on { background: #b3122e; border-color: #ff5b74; }
+  .hud-label { color: rgba(160,225,255,0.55); font-size: 10px; letter-spacing: 0.14em; }
+  .hud-title { font-weight: 700; letter-spacing: 0.32em; text-shadow: 0 0 14px currentColor; }
+  .hud-btn {
+    border: 1px solid rgba(127,227,255,0.35);
+    background: rgba(10,22,30,0.7);
+    color: #d9f6ff; border-radius: 6px; padding: 0.55rem 0.85rem;
+    letter-spacing: 0.16em; font-size: 11px; font-family: inherit; cursor: pointer;
+    backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    transition: background 0.15s, box-shadow 0.15s;
+    text-align: left;
+  }
+  .hud-btn:hover, .hud-btn:active { background: rgba(20,60,80,0.8); box-shadow: 0 0 16px rgba(127,227,255,0.35); }
+  .hud-btn.on { background: rgba(179,18,46,0.75); border-color: var(--red); color: #fff; box-shadow: 0 0 16px rgba(255,91,116,0.45); }
+
+  /* corner brackets */
+  .crn { position: absolute; width: 26px; height: 26px; z-index: 9; pointer-events: none; opacity: 0.55; }
+  .crn.tl { top: calc(env(safe-area-inset-top, 0px) + 8px); left: 8px; border-top: 2px solid var(--cy); border-left: 2px solid var(--cy); }
+  .crn.tr { top: calc(env(safe-area-inset-top, 0px) + 8px); right: 8px; border-top: 2px solid var(--cy); border-right: 2px solid var(--cy); }
+  .crn.bl { bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); left: 8px; border-bottom: 2px solid var(--cy); border-left: 2px solid var(--cy); }
+  .crn.br { bottom: calc(env(safe-area-inset-bottom, 0px) + 8px); right: 8px; border-bottom: 2px solid var(--cy); border-right: 2px solid var(--cy); }
+
+  /* ---- top-left: body track ---- */
+  #hudTL {
+    position: absolute; z-index: 10; pointer-events: auto;
+    top: calc(env(safe-area-inset-top, 0px) + 14px); left: 14px;
+    width: min(46vw, 15rem); padding: 10px 11px;
+  }
+  #hudTL .row1 { display: flex; align-items: center; justify-content: space-between; }
+  #trkState { font-weight: 700; color: #ff6b6b; letter-spacing: 0.18em; }
+  #trkState.locked { color: var(--cy); text-shadow: 0 0 10px rgba(127,227,255,0.7); }
+  .bar { margin-top: 6px; height: 4px; width: 100%; overflow: hidden; border-radius: 2px; background: rgba(255,255,255,0.1); }
+  .bar > i { display: block; height: 100%; width: 0%; background: rgba(127,227,255,0.8); transition: width 0.25s; }
+  .grid2 { margin-top: 8px; display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; color: rgba(255,255,255,0.85); }
+  .grid2 .v { text-align: right; white-space: nowrap; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; background: #f87171; vertical-align: middle; }
+  .dot.on { background: var(--cy); box-shadow: 0 0 8px var(--cy); }
+  .dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+  .hlabel { color: rgba(255,255,255,0.75); margin: 0 2px; }
+  .fdot { display: inline-block; width: 6px; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.2); margin-right: 2px; vertical-align: middle; }
+  .fdot.on { background: var(--cy); box-shadow: 0 0 6px var(--cy); }
+  .fgroup { margin-left: 8px; }
+
+  /* ---- top-center: suit state ---- */
+  #suitTitle { position: absolute; z-index: 10; top: calc(env(safe-area-inset-top, 0px) + 14px); left: 50%; transform: translateX(-50%); text-align: center; pointer-events: none; }
+  #suitName { font-size: 15px; color: rgba(255,255,255,0.7); }
+  #suitName.armoured { color: var(--red); }
+  #suitSub { margin-top: 3px; font-size: 10px; color: rgba(160,225,255,0.6); letter-spacing: 0.22em; }
+
+  /* ---- top-right: performance ---- */
+  #perfPanel {
+    position: absolute; z-index: 10; pointer-events: auto;
+    top: calc(env(safe-area-inset-top, 0px) + 14px); right: 14px;
+    padding: 10px 11px; text-align: right; min-width: 8.5rem;
+  }
+  #fpsBig { font-size: 20px; font-weight: 700; line-height: 1; color: #bfefff; }
+  #fpsBig small { font-size: 10px; color: rgba(255,255,255,0.5); margin-left: 4px; letter-spacing: 0.14em; }
+  #perfPanel .grid2 { text-align: left; }
+
+  /* ---- bottom-center: gesture ring + hint ---- */
+  #bottomCenter {
+    position: absolute; z-index: 10; bottom: calc(env(safe-area-inset-bottom, 0px) + 14px);
+    left: 50%; transform: translateX(-50%);
+    display: flex; flex-direction: column; align-items: center; gap: 8px; pointer-events: none;
+    width: min(92vw, 34rem);
+  }
+  #ringWrap { position: relative; width: 92px; height: 92px; }
+  #ringWrap svg { transform: rotate(-90deg); }
+  #ringEmoji { position: absolute; inset: 0; display: grid; place-items: center; font-size: 26px; }
+  #hintPill { padding: 7px 14px; text-align: center; color: rgba(255,255,255,0.88); line-height: 1.5; max-width: 100%; }
+
+  /* ---- bottom-left controls ---- */
+  #controls {
+    position: absolute; z-index: 11; bottom: calc(env(safe-area-inset-bottom, 0px) + 14px); left: 14px;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+
+  /* ---- help panel ---- */
+  #helpPanel {
+    position: absolute; z-index: 40; right: 14px; bottom: calc(env(safe-area-inset-bottom, 0px) + 14px);
+    width: min(80vw, 19rem); padding: 14px 16px; line-height: 1.65; color: rgba(255,255,255,0.8);
+  }
+  #helpPanel h2 { margin: 0 0 8px; font-size: 12px; color: var(--cy); letter-spacing: 0.24em; }
+  #helpPanel ul { margin: 0; padding-left: 1.1em; }
+  #helpPanel li { margin: 4px 0; }
+  #helpPanel .hud-btn { margin-top: 10px; }
+
+  /* ---- OpenCV face overlay ---- */
   #faceBox {
-    position: absolute; z-index: 4; border: 2px solid rgba(120, 230, 255, .9); border-radius: 8px;
-    display: none; pointer-events: none; box-shadow: 0 0 12px rgba(120,230,255,.35) inset;
+    position: absolute; z-index: 4; border: 2px solid rgba(120,230,255,0.9); border-radius: 8px;
+    display: none; pointer-events: none; box-shadow: 0 0 12px rgba(120,230,255,0.35) inset;
   }
-  #faceBox::after {
-    content: "OpenCV face"; position: absolute; top: -18px; left: 0; font-size: 11px; color: #9be9ff;
+  #faceBox::after { content: "OpenCV face"; position: absolute; top: -18px; left: 0; font-size: 10px; letter-spacing: 0.14em; color: #9be9ff; }
+
+  /* ---- toast ---- */
+  #toast {
+    position: absolute; z-index: 45; left: 50%; transform: translateX(-50%);
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 118px);
+    max-width: 86vw; padding: 8px 14px; text-align: center;
+    color: #ffe1e6; background: rgba(40,8,14,0.85); border: 1px solid rgba(255,91,116,0.4); border-radius: 8px;
   }
-  #err {
-    position: absolute; inset: auto 12px 84px 12px; z-index: 6; display: none;
-    color: #ffb3bd; background: rgba(40,8,14,.8); padding: 10px 12px; border-radius: 10px; font-size: 13px;
+
+  /* ---- loader overlay ---- */
+  #loader {
+    position: absolute; inset: 0; z-index: 50; display: grid; place-items: center;
+    background: radial-gradient(ellipse at center, rgba(6,12,20,0.82), rgba(0,0,0,0.94));
+    transition: opacity 0.6s ease; padding: 16px;
+  }
+  #loader.gone { opacity: 0; pointer-events: none; }
+  #loader .inner { width: 100%; max-width: 26rem; text-align: center; }
+  .reactor { width: 80px; height: 80px; margin: 0 auto 20px; border-radius: 999px; border: 1px solid rgba(127,227,255,0.4); padding: 8px; }
+  .reactor-core {
+    height: 100%; width: 100%; border-radius: 999px;
+    background: radial-gradient(circle, #e8fbff 0%, #62d8ff 35%, rgba(0,90,160,0.2) 70%, transparent 75%);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+  @keyframes pulse { 0%,100% { opacity: 0.55; transform: scale(0.96); } 50% { opacity: 1; transform: scale(1.03); } }
+  #loader h1 { margin: 0; font-size: 24px; color: #fff; }
+  #loader .sub { margin: 8px 0 0; font-size: 11px; line-height: 1.6; color: rgba(255,255,255,0.6); letter-spacing: 0.06em; }
+  .spinwrap { margin-top: 26px; display: flex; flex-direction: column; align-items: center; gap: 12px; color: #bfefff; }
+  .spinner { width: 32px; height: 32px; border-radius: 999px; border: 2px solid rgba(127,227,255,0.3); border-top-color: #bff3ff; animation: spin 0.9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #loadBar { margin-top: 18px; height: 5px; width: 100%; overflow: hidden; border-radius: 3px; background: rgba(255,255,255,0.1); }
+  #loadFill { display: block; height: 100%; width: 4%; background: var(--cy); box-shadow: 0 0 10px rgba(127,227,255,0.8); transition: width 0.4s ease; }
+  #stepList { margin: 16px auto 0; padding: 0; list-style: none; text-align: left; max-width: 17rem; color: rgba(255,255,255,0.4); line-height: 2; }
+  #stepList li::before { content: "○  "; }
+  #stepList li.active { color: #bfefff; }
+  #stepList li.active::before { content: "◉  "; }
+  #stepList li.done { color: rgba(127,227,255,0.85); }
+  #stepList li.done::before { content: "✓  "; }
+  #loader .hints { margin: 20px 0 0; padding: 0; list-style: none; text-align: left; font-size: 11px; line-height: 1.8; color: rgba(255,255,255,0.55); }
+  #loader .credit { margin-top: 18px; font-size: 10px; color: rgba(255,255,255,0.35); line-height: 1.6; }
+
+  /* ---- error overlay ---- */
+  #errPanel { position: absolute; inset: 0; z-index: 60; display: grid; place-items: center; background: rgba(0,0,0,0.82); padding: 16px; }
+  #errPanel .card { width: 100%; max-width: 26rem; padding: 20px; border-color: rgba(248,113,113,0.4); }
+  #errTitle { color: #fca5a5; font-size: 15px; }
+  #errMsg { margin-top: 10px; font-size: 12px; line-height: 1.7; color: rgba(255,255,255,0.85); letter-spacing: 0.02em; }
+  #errPanel .btns { margin-top: 16px; display: flex; gap: 10px; }
+
+  @media (max-width: 640px) {
+    #perfPanel .extra { display: none; }
+    #hudTL { width: 46vw; }
+    #suitName { font-size: 12px; }
+    #loader h1 { font-size: 19px; }
   }
 </style>
 </head>
 <body>
 <canvas id="bg"></canvas>
 <div id="faceBox"></div>
-<div id="hud">Starting camera…</div>
-<div id="err"></div>
-<div id="bar">
-  <button id="assembleBtn" type="button">✊ Suit up</button>
-  <button id="eraseBtn" type="button">🫥 Erase me</button>
+<div class="crn tl"></div><div class="crn tr"></div><div class="crn bl"></div><div class="crn br"></div>
+
+<!-- top-left: body track -->
+<section id="hudTL" class="hud-panel">
+  <div class="row1"><span class="hud-label">BODY TRACK</span><span id="trkState">SEARCHING</span></div>
+  <div class="bar"><i id="trkBarFill"></i></div>
+  <div class="grid2">
+    <span class="hud-label">ENGINE</span><span class="v" id="trkEngine">—</span>
+    <span class="hud-label">HEAD</span><span class="v" id="trkHead">—</span>
+    <span class="hud-label">DEPTH</span><span class="v" id="trkDepth">—</span>
+    <span class="hud-label">HANDS</span><span class="v" id="trkHands">—</span>
+    <span class="hud-label">FINGERS</span><span class="v" id="trkFingers">—</span>
+    <span class="hud-label">FACE · CV</span><span class="v" id="trkFace">—</span>
+  </div>
+</section>
+
+<!-- top-center: suit state -->
+<div id="suitTitle">
+  <div id="suitName" class="hud-title">INITIALISING</div>
+  <div id="suitSub">C++ WASM ENGINE · OPENCV</div>
 </div>
+
+<!-- top-right: performance -->
+<aside id="perfPanel" class="hud-panel">
+  <div id="fpsBig">0<small>FPS</small></div>
+  <div class="grid2">
+    <span class="hud-label">ENGINE</span><span class="v" id="perfEngine">—</span>
+    <span class="hud-label extra">OPENCV FACE</span><span class="v extra" id="perfFace">—</span>
+    <span class="hud-label extra">CAMERA</span><span class="v extra" id="perfCam">—</span>
+    <span class="hud-label extra">CANVAS</span><span class="v extra" id="perfRes">—</span>
+  </div>
+</aside>
+
+<!-- bottom-center: gesture ring + hint -->
+<div id="bottomCenter">
+  <div id="ringWrap" class="hidden">
+    <svg width="92" height="92">
+      <circle cx="46" cy="46" r="40" stroke="rgba(127,227,255,0.15)" stroke-width="4" fill="none"></circle>
+      <circle id="ringFg" cx="46" cy="46" r="40" stroke="#ff6b5b" stroke-width="4" fill="none" stroke-linecap="round"></circle>
+    </svg>
+    <div id="ringEmoji">✊</div>
+  </div>
+  <div id="hintPill" class="hud-panel">INITIALISING…</div>
+</div>
+
+<!-- bottom-left controls -->
+<nav id="controls">
+  <button id="assembleBtn" class="hud-btn" type="button">⬆ SUIT UP</button>
+  <button id="eraseBtn" class="hud-btn" type="button">🫥 ERASE ME</button>
+  <button id="flipBtn" class="hud-btn" type="button">🔄 FLIP CAMERA</button>
+  <button id="helpBtn" class="hud-btn" type="button">? HELP</button>
+</nav>
+
+<!-- help -->
+<div id="helpPanel" class="hud-panel hidden">
+  <h2>HOW TO USE</h2>
+  <ul>
+    <li>Prop the tablet up, step back 2–3 m so your whole body is visible.</li>
+    <li>✊ Raise one hand above your shoulder and close your fist → suit assembles. Repeat → suit detaches. Or tap <b>SUIT UP</b>.</li>
+    <li>🫥 <b>ERASE ME</b> removes your real body live (selfie segmentation) — only the 3D suit remains, copying your pose.</li>
+    <li>🖐 Every finger is tracked — the gauntlets copy each finger you raise or fold.</li>
+    <li>◉ The cyan box is OpenCV's face detector (C++), assisting head tracking.</li>
+    <li>ENGINE shows <b>C++ WASM</b> when the compiled tracker is running, JS fallback if it couldn't load.</li>
+  </ul>
+  <button id="helpClose" class="hud-btn" type="button">CLOSE</button>
+</div>
+
+<div id="toast" class="hidden"></div>
+
+<!-- loader -->
+<div id="loader">
+  <div class="inner">
+    <div class="reactor"><div class="reactor-core"></div></div>
+    <h1 class="hud-title">IRON MAN · AR</h1>
+    <p class="sub">C++ EDITION — real-time body-tracked armour.<br/>On-device MediaPipe + C++ OpenCV tracker (WebAssembly), genuine 3D GLB armour, no cloud.</p>
+    <div class="spinwrap">
+      <div class="spinner"></div>
+      <span id="loadStep">Starting…</span>
+    </div>
+    <div id="loadBar"><i id="loadFill"></i></div>
+    <ul id="stepList">
+      <li data-step="camera">Camera</li>
+      <li data-step="model">Armour model</li>
+      <li data-step="ai">AI trackers (pose · hands)</li>
+      <li data-step="cpp">C++ engine (OpenCV)</li>
+    </ul>
+    <ul class="hints">
+      <li>• Prop the device up, step back 2–3 m so your whole body is visible.</li>
+      <li>• ✊ Raise one hand + close fist → suit assembles. Repeat → detaches.</li>
+      <li>• 🫥 ERASE ME hides your real body (digital double).</li>
+    </ul>
+    <p class="credit">Armour model: “Iron-Man Mark 85 | Rigged” by 9A Films (Sketchfab), CC-BY-4.0 — converted into 29 body-tracked pieces.</p>
+  </div>
+</div>
+
+<!-- error -->
+<div id="errPanel" class="hidden">
+  <div class="card hud-panel">
+    <div id="errTitle" class="hud-title">STARTUP FAILED</div>
+    <p id="errMsg">Something went wrong.</p>
+    <div class="btns">
+      <button id="retryBtn" class="hud-btn" type="button">↻ RETRY</button>
+      <button id="dismissBtn" class="hud-btn" type="button">DISMISS</button>
+    </div>
+  </div>
+</div>
+
 <!-- C++ module (OpenCV + tracker, compiled to WASM). If this 404s the page
      falls back to a small JS smoother so the 3D never breaks. -->
 <script src="./wasm/cpp-armour.js"></script>
